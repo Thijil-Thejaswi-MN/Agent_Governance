@@ -119,3 +119,95 @@ Expected output prints:
 - registration verification status, `card_kid`, `card_hash`, and any ignored `extra_skills`
 - `[benign_call]` outcome, remote task ID, `integrity=untrusted`, and receipt ID (`verified=True`)
 - `[hostile_call]` outcome, follow-up `http_post` blocked by Rule 2, and receipt ID (`verified=True`)
+
+---
+
+## Inbound (outside callers -> our governed agents)
+
+### Safety rules
+1. **The server stays bound to `127.0.0.1`.** Never bind the governance server to `0.0.0.0` or a public interface.
+2. **The tunnel is the only way in.** Expose it temporarily via a Cloudflare quick tunnel.
+3. **Stop the tunnel after the demo.** Close `cloudflared` as soon as the check finishes.
+
+### 1. Start a Cloudflare quick tunnel and set `A2A_PUBLIC_BASE_URL`
+
+In one terminal, start the quick tunnel pointing to the local server on `127.0.0.1:8000`:
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8000
+```
+
+Copy the `https://*.trycloudflare.com` URL it prints, then start the server bound to `127.0.0.1`:
+
+```bash
+export A2A_PUBLIC_BASE_URL="https://YOUR-TUNNEL-ID.trycloudflare.com"
+python -m demo.security_monitor.app.gateway.server
+```
+
+### 2. Expose `shop_agent` (admin only)
+
+```bash
+python - <<'PY'
+import json, os, urllib.request
+payload = json.dumps({
+    "agent_id": "shop_agent",
+    "files_read": ["input/catalog.csv", "input/policies.txt"],
+    "files_write": ["output/*"],
+    "tools": ["read_file", "write_file", "http_post"],
+    "network": [],
+    "max_reply_label": "internal",
+}).encode("utf-8")
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/api/governance/exposed-agents",
+    data=payload,
+    headers={
+        "Content-Type": "application/json",
+        "X-Operator-Token": os.environ["GOVERNANCE_OPERATOR_TOKEN"],
+    },
+)
+with urllib.request.urlopen(req) as resp:
+    print(resp.read().decode("utf-8"))
+PY
+```
+
+### 3. Create an outside caller and save its token (`chmod 600`)
+
+```bash
+python - <<'PY'
+import json, os, pathlib, urllib.request
+payload = json.dumps({
+    "caller_id": "remote_shopper",
+    "display_name": "Remote Shopper",
+    "allowed_agents": ["shop_agent"],
+    "max_open_tasks": 4,
+}).encode("utf-8")
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/api/governance/outside-callers",
+    data=payload,
+    headers={
+        "Content-Type": "application/json",
+        "X-Operator-Token": os.environ["GOVERNANCE_OPERATOR_TOKEN"],
+    },
+)
+with urllib.request.urlopen(req) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+tok_path = pathlib.Path(os.path.expanduser("~/.secrets/a2a_caller.token"))
+tok_path.parent.mkdir(parents=True, exist_ok=True)
+tok_path.write_text(data["bearer_token"], encoding="utf-8")
+os.chmod(tok_path, 0o600)
+print("Saved caller token to", tok_path)
+PY
+```
+
+### 4. Run the inbound check from another machine or cloud shell
+
+Copy `~/.secrets/a2a_caller.token` and `~/.agent_governance/keys/default/public_keys.json` to the remote machine, then run:
+
+```bash
+python scripts/a2a_inbound_check.py \
+  --base-url https://YOUR-TUNNEL-ID.trycloudflare.com \
+  --token-file ~/.secrets/a2a_caller.token \
+  --pubkey ./public_keys.json
+```
+
+When finished, stop the `cloudflared` tunnel (`Ctrl+C`).

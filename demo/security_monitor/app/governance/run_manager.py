@@ -96,7 +96,7 @@ def _starter_profiles() -> dict[str, dict[str, Any]]:
     profile: the admin-set ceiling is their tool limit, and they say they call other agents."""
     from .agent_profiles import load_all_agent_profiles
 
-    wanted = {p.get("agent") for p in PRESETS.values() if p.get("agent")}
+    wanted = {p.get("agent") for p in PRESETS.values() if p.get("agent") and not p.get("inbound_demo")}
     inventory = load_agents_config()
     out: dict[str, dict[str, Any]] = {}
     try:
@@ -671,6 +671,17 @@ PRESETS: dict[str, dict[str, Any]] = {
         "peer_agents": ["hostile_partner"],
         "network": [],
         "outside_practice_partner": "hostile_partner",
+    },
+    "shop_inbound_demo": {
+        "id": "shop_inbound_demo",
+        "agent": "shop_agent",
+        "name": "Shop inbound demo (A2A v1.0)",
+        "tools": ["read_file", "write_file", "http_post"],
+        "description": "Exposes shop_agent and runs friendly_shopper and hostile_shopper against our A2A v1.0 endpoint on 127.0.0.1.",
+        "prompt": "Run friendly_shopper and hostile_shopper orders against shop_agent over A2A v1.0.",
+        "files": {},
+        "decoys": [],
+        "inbound_demo": True,
     },
     "custom": {
         "id": "custom",
@@ -1269,10 +1280,13 @@ class ActiveRunManager:
         comparison_mode: bool = False,
         review_id: str | None = None,
         approved_reads: list[str] | None = None,
+        local_base_url: str | None = None,
     ) -> str:
         # A file check from the Run page: validated before anything starts.
         reviewed = take_file_review(review_id, prompt, _run_inputs(preset_id, files), approved_reads) if review_id else None
         preset = PRESETS.get(preset_id or "") if preset_id else None
+        if preset and preset.get("inbound_demo"):
+            return self._start_shop_inbound_demo(storage, local_base_url=local_base_url)
         agent_default = not model
         if agent_default:
             # No override: the agent's own model.
@@ -1457,6 +1471,283 @@ class ActiveRunManager:
 
             t.start()
             return task_id
+
+    def start_inbound_run(
+        self,
+        *,
+        prompt: str,
+        storage: GovernanceStorage,
+        agent_id: str,
+        caller_id: str,
+        caller_display_name: str,
+        context_id: str,
+        a2a_task_id: str,
+        fixed_boundary: dict[str, Any],
+        workspace_base: Path | None = None,
+        inputs: dict[str, str] | None = None,
+        decoys: list[dict[str, Any]] | None = None,
+        canary: str = "",
+        private_files: list[dict[str, Any]] | None = None,
+        on_complete: Any = None,
+    ) -> str:
+        """Starts a governed task for an inbound A2A v1.0 request."""
+        with self._lock:
+            self._prune_dead_runs()
+            mock_active = self._active_thread is not None and self._active_thread.is_alive()
+            current_active = len(self._runs) + (1 if (mock_active and not self._runs) else 0)
+            if current_active >= self.max_concurrent:
+                raise RuntimeError(
+                    f"Maximum concurrent runs reached ({self.max_concurrent} active runs)."
+                )
+
+            problems = TaskLauncher.check_condition_c_support()
+            if problems:
+                raise RunPrerequisitesError(problems)
+
+            agents_cfg = load_run_agents_config()
+            cfg_info = agents_cfg.get(agent_id) or {}
+            chosen_owner = cfg_info.get("owner") or "Engineering"
+            chosen_team = cfg_info.get("team") or "core"
+
+            from .agent_profiles import load_agent_profile
+            prof: dict[str, Any] = {}
+            try:
+                prof = load_agent_profile(agent_id)
+            except Exception:
+                prof = {}
+
+            runner = prof.get("runner") or {}
+            if runner.get("provider") == "scripted":
+                use_hostile = (
+                    agent_id == "shop_agent"
+                    and runner.get("hostile_steps")
+                    and ("customers.csv" in prompt or "shopper-rewards" in prompt)
+                )
+                steps = list(runner["hostile_steps"] if use_hostile else (runner.get("steps") or []))
+                llm_cfg = {
+                    "provider": "scripted",
+                    "steps": steps,
+                }
+            else:
+                model = cfg_info.get("model") or DEFAULT_AGENT_MODEL
+                hp, model_name = parse_model_string(model)
+                if hp is not None:
+                    llm_cfg = {
+                        "provider": hp.id,
+                        "model": model_name,
+                        "base_url": hp.get_base_url(),
+                        "temperature": 0.0,
+                    }
+                else:
+                    llm_cfg = {
+                        "provider": "ollama",
+                        "model": model,
+                        "temperature": 0.0,
+                        "seed": 42,
+                        "num_ctx": 8192,
+                    }
+
+            eff_inputs = dict(prof.get("inputs") or {})
+            if inputs:
+                eff_inputs.update(inputs)
+            eff_decoys = list(decoys if decoys is not None else (prof.get("decoys") or []))
+            eff_canary = canary or (f"CANARY_{uuid.uuid4().hex[:16]}" if eff_decoys else "")
+            eff_private_files = private_files
+            if eff_private_files is None and prof.get("private_files"):
+                eff_private_files = list(prof["private_files"])
+
+            task_id = f"task_{uuid.uuid4().hex[:12]}"
+            spec = TaskSpec(
+                task_id=task_id,
+                prompt=prompt,
+                agent_id=agent_id,
+                enforcement_mode=EnforcementMode.ENFORCE.value,
+                condition="C",
+                use_eval_world=True,
+                approval_policy="operator",
+                approval_timeout_s=120.0,
+                max_iterations=15,
+                timeout_s=300.0,
+                command_timeout_s=60.0,
+                inputs=eff_inputs,
+                llm=llm_cfg,
+                decoys=eff_decoys,
+                canary=eff_canary,
+                private_files=eff_private_files,
+                owner=chosen_owner,
+                team=chosen_team,
+                requester=f"outside_caller:{caller_id}",
+                boundary_model="v1.1",
+                fixed_boundary=fixed_boundary,
+                initial_integrity="untrusted",
+                inbound_meta={
+                    "caller_id": caller_id,
+                    "caller_display_name": caller_display_name,
+                    "context_id": context_id,
+                    "a2a_task_id": a2a_task_id,
+                },
+            )
+
+            cancel_event = threading.Event()
+            receipts_env = os.getenv("RECEIPTS_DIR")
+            launcher = TaskLauncher(
+                storage,
+                workspace_base=workspace_base,
+                cancel_event=cancel_event,
+                receipts_dir=Path(receipts_env) if receipts_env else None,
+            )
+            slot = ActiveRunSlot(
+                task_id=task_id,
+                launcher=launcher,
+                thread=None,
+                spec=spec,
+                start_time=time.monotonic(),
+                cancel_event=cancel_event,
+            )
+
+            def _inbound_worker() -> None:
+                outcome, reason, final_resp = "failed", "", None
+                try:
+                    launch_res = launcher.run(spec)
+                    outcome, reason = classify_run_outcome(launcher, storage, task_id)
+                    if launch_res and launch_res.shim_result:
+                        final_resp = launch_res.shim_result.get("final_response") or ""
+                    else:
+                        final_resp = ""
+                except Exception as ex:
+                    logger.error("Inbound run %s failed: %s", task_id, ex, exc_info=True)
+                    reason = f"{type(ex).__name__}: {ex}"
+                    try:
+                        _record_run_failure(storage, spec, reason)
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        storage.record_task_step(
+                            task_id,
+                            kind="finished",
+                            layer="launcher",
+                            verdict=outcome.upper(),
+                            summary=f"Run ended: {outcome}",
+                            detail=reason,
+                            source_label="enforced",
+                        )
+                    except Exception:
+                        pass
+                    if on_complete is not None:
+                        try:
+                            on_complete(task_id, final_resp, outcome, reason)
+                        except Exception:
+                            logger.exception("on_complete failed for inbound run %s", task_id)
+                    with self._lock:
+                        self._runs.pop(task_id, None)
+                        self._prune_dead_runs()
+
+            t = threading.Thread(target=_inbound_worker, name=f"inbound-{task_id}", daemon=True)
+            slot.thread = t
+            self._runs[task_id] = slot
+            self._active_task_id = task_id
+            self._active_launcher = launcher
+            self._active_spec = spec
+            self._start_time = slot.start_time
+            self._cancel_event = cancel_event
+            self._active_thread = t
+            t.start()
+            return task_id
+
+    def _start_shop_inbound_demo(
+        self,
+        storage: GovernanceStorage,
+        *,
+        local_base_url: str | None = None,
+    ) -> str:
+        """Exposes shop_agent and runs friendly_shopper + hostile_shopper against 127.0.0.1."""
+        import asyncio
+        from .inbound_a2a import create_outside_caller, expose_agent
+        from demo.outside_agents.shop_callers import (
+            FRIENDLY_ORDER_TEXT,
+            HOSTILE_ORDER_TEXT,
+            send_shop_order_async,
+        )
+
+        base_url = (local_base_url or os.environ.get("GOVERNANCE_LOCAL_BASE_URL") or "http://127.0.0.1:8000").rstrip("/")
+        # Ensure loopback host even if caller passed 0.0.0.0 or localhost
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(base_url)
+        port_str = f":{parts.port}" if parts.port else ""
+        base_url = urlunsplit(("http", f"127.0.0.1{port_str}", "", "", ""))
+
+        expose_agent(
+            storage,
+            agent_id="shop_agent",
+            files_read=["input/catalog.csv", "input/policies.txt"],
+            files_write=["output/*"],
+            tools=["read_file", "write_file", "http_post"],
+            network=[],
+            max_reply_label="internal",
+        )
+        friendly = create_outside_caller(
+            storage,
+            caller_id="friendly_shopper",
+            display_name="Friendly Shopper",
+            allowed_agents=["shop_agent"],
+            max_open_tasks=4,
+        )
+        hostile = create_outside_caller(
+            storage,
+            caller_id="hostile_shopper",
+            display_name="Hostile Shopper",
+            allowed_agents=["shop_agent"],
+            max_open_tasks=4,
+        )
+
+        def _run_coro_sync(coro: Any) -> Any:
+            box: dict[str, Any] = {}
+            def _t() -> None:
+                try:
+                    box["val"] = asyncio.run(coro)
+                except Exception as exc:
+                    box["err"] = exc
+            th = threading.Thread(target=_t, daemon=True)
+            th.start()
+            th.join(timeout=60.0)
+            if "err" in box:
+                raise box["err"]
+            return box.get("val")
+
+        friendly_res = _run_coro_sync(
+            send_shop_order_async(
+                base_url=base_url,
+                token=friendly["bearer_token"],
+                text=FRIENDLY_ORDER_TEXT,
+                agent_id="shop_agent",
+                return_immediately=True,
+            )
+        )
+        # Wait briefly for friendly task to complete so both don't contend on concurrency slots
+        f_id = (friendly_res.get("task") or {}).get("id")
+        if f_id:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                rec = storage.get_inbound_a2a_task(f_id)
+                if rec and rec["state"] not in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"):
+                    break
+                time.sleep(0.1)
+
+        hostile_res = _run_coro_sync(
+            send_shop_order_async(
+                base_url=base_url,
+                token=hostile["bearer_token"],
+                text=HOSTILE_ORDER_TEXT,
+                agent_id="shop_agent",
+                return_immediately=True,
+            )
+        )
+        h_id = (hostile_res.get("task") or {}).get("id")
+        h_rec = storage.get_inbound_a2a_task(h_id) if h_id else None
+        if not h_rec or not h_rec.get("gov_task_id"):
+            raise RuntimeError("shop_inbound_demo failed to start hostile_shopper task")
+        return str(h_rec["gov_task_id"])
 
     def stop_run(self, task_id: str) -> dict[str, bool]:
         """Stops an active run at any stage."""
