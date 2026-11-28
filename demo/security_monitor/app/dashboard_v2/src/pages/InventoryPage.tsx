@@ -354,6 +354,8 @@ export const InventoryPage: React.FC = () => {
   const [requests, setRequests] = useState<ExpansionItem[]>([]);
   const [inventory, setInventory] = useState<AgentInventoryItem[]>([]);
   const [configured, setConfigured] = useState<ConfiguredAgent[]>([]);
+  const [exposedAgents, setExposedAgents] = useState<import('../types').ExposedAgentRecord[]>([]);
+  const [outsideCallers, setOutsideCallers] = useState<import('../types').OutsideCallerRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
 
@@ -375,13 +377,17 @@ export const InventoryPage: React.FC = () => {
       api.getExpansions().catch(() => [] as ExpansionItem[]),
       api.getInventory().catch(() => [] as AgentInventoryItem[]),
       api.getRunAgents().catch(() => [] as ConfiguredAgent[]),
+      api.getExposedAgents().catch(() => []),
+      api.getOutsideCallers().catch(() => []),
     ])
-      .then(([ts, rs, inv, cfg]) => {
+      .then(([ts, rs, inv, cfg, exp, callers]) => {
         // The inventory is the organisation's own agents; an example's starter (the Planner) is not one.
         setConfigured(cfg.filter(a => !a.multi_agent));
         setTasks(ts);
         setRequests(rs);
         setInventory(inv);
+        setExposedAgents(exp);
+        setOutsideCallers(callers);
         setNow(Date.now());
         setError(null);
       })
@@ -623,6 +629,77 @@ export const InventoryPage: React.FC = () => {
                 <ul id="outside-agents-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {outsideAgents.map(a => (
                     <OutsideAgentCard key={a.agent_id} item={a} />
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {exposedAgents.length > 0 && (
+              <section className="flex flex-col gap-3" id="exposed-agents-section">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="m-0 text-[18px] sm:text-[20px] font-semibold text-fg">
+                    Exposed agents (A2A)
+                  </h2>
+                  <span className="text-[13px] text-fg-3">
+                    Our agents accepting inbound A2A v1.0 tasks within an admin-set ceiling.
+                  </span>
+                </div>
+                <ul id="exposed-agents-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {exposedAgents.map(ea => (
+                    <li
+                      key={ea.agent_id}
+                      data-exposed-agent-card={ea.agent_id}
+                      className="card p-5 rounded-xl border border-line bg-surface-1 flex flex-col gap-3 min-w-0"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <span className="text-[16px] font-semibold text-fg [overflow-wrap:anywhere]">{ea.name || ea.agent_id}</span>
+                          <span className="font-mono text-[12px] text-fg-3">{ea.agent_id}</span>
+                        </div>
+                        <StatusPill tone={ea.exposed ? 'ok' : 'bad'} label={ea.exposed ? 'exposed' : 'unexposed'} />
+                      </div>
+                      <div className="rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[12px] flex flex-col gap-1" data-exposed-ceiling>
+                        <span className="text-fg-3 font-medium">Inbound ceiling</span>
+                        <span><span className="text-fg-3">Read: </span><span className="font-mono text-fg">{ea.files_read.length ? ea.files_read.join(', ') : 'none'}</span></span>
+                        <span><span className="text-fg-3">Write: </span><span className="font-mono text-fg">{ea.files_write.length ? ea.files_write.join(', ') : 'none'}</span></span>
+                        <span><span className="text-fg-3">Tools: </span><span className="font-mono text-fg">{ea.tools.length ? ea.tools.join(', ') : 'none'}</span></span>
+                        <span><span className="text-fg-3">Max reply label: </span><span className="font-mono text-fg">{ea.max_reply_label}</span></span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {outsideCallers.length > 0 && (
+              <section className="flex flex-col gap-3" id="outside-callers-section">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="m-0 text-[18px] sm:text-[20px] font-semibold text-fg">
+                    Outside callers (A2A)
+                  </h2>
+                  <span className="text-[13px] text-fg-3">
+                    External callers issued bearer tokens for exposed agents.
+                  </span>
+                </div>
+                <ul id="outside-callers-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {outsideCallers.map(oc => (
+                    <li
+                      key={oc.caller_id}
+                      data-outside-caller-card={oc.caller_id}
+                      className="card p-5 rounded-xl border border-line bg-surface-1 flex flex-col gap-3 min-w-0"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <span className="text-[16px] font-semibold text-fg [overflow-wrap:anywhere]">{oc.display_name}</span>
+                          <span className="font-mono text-[12px] text-fg-3">{oc.caller_id}</span>
+                        </div>
+                        <StatusPill tone={oc.revoked ? 'bad' : 'ok'} label={oc.revoked ? 'revoked' : 'active'} />
+                      </div>
+                      <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] flex flex-col gap-1">
+                        <span><span className="text-fg-3">Allowed agents: </span><span className="font-mono text-fg">{oc.allowed_agents.length ? oc.allowed_agents.join(', ') : 'none'}</span></span>
+                        <span><span className="text-fg-3">Open task limit: </span><span className="font-mono text-fg">{oc.max_open_tasks}</span></span>
+                      </div>
+                    </li>
                   ))}
                 </ul>
               </section>

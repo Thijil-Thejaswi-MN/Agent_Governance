@@ -137,6 +137,11 @@ export const ConversationsPage: React.FC = () => {
 
   const outsideAgentsList = useMemo(() => Object.values(outsideAgentsMap), [outsideAgentsMap]);
 
+  const outsideCallersList = useMemo(() => {
+    if (!job?.agents) return [];
+    return job.agents.filter((a) => a.kind === 'outside_caller' || a.outside_caller);
+  }, [job?.agents]);
+
   // Counts for the header
   const counts = useMemo(() => {
     const agentCount = job?.agents.length || 0;
@@ -343,11 +348,31 @@ export const ConversationsPage: React.FC = () => {
         </div>
       </header>
 
-      {outsideAgentsList.length > 0 && (
+      {(outsideAgentsList.length > 0 || outsideCallersList.length > 0) && (
         <div
           id="outside-agents-strip"
           className="px-6 py-2.5 border-b border-line bg-surface-2 shrink-0 flex items-center gap-3 flex-wrap"
         >
+          {outsideCallersList.map((oc) => (
+            <div
+              key={oc.id}
+              data-outside-caller={oc.id}
+              className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border border-line bg-surface-1 text-[12px] flex-wrap"
+            >
+              <span className="font-semibold text-fg">{oc.display_name || oc.name}</span>
+              <span
+                className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-surface-2 border border-line text-info"
+                data-badge="outside-caller-a2a"
+              >
+                outside caller (A2A)
+              </span>
+              {job?.inbound_a2a?.state && (
+                <span className="font-mono text-[11px] text-fg-3">
+                  {job.inbound_a2a.state}
+                </span>
+              )}
+            </div>
+          ))}
           {outsideAgentsList.map((oa) => {
             const isVerified = oa.card_status === 'verified';
             const statusText =

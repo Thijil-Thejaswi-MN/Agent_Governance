@@ -36,6 +36,8 @@ export interface TaskRecord {
   has_children?: boolean;
   a2a_messages_count?: number;
   can_call_agents?: boolean; // its boundary lists peer agents: it may start agent conversations
+  inbound_caller_id?: string | null;
+  inbound_caller_name?: string | null;
 }
 
 export interface TaskBoundary {
@@ -571,6 +573,9 @@ export interface A2AAgent {
   colour_index: number;
   kind?: string;
   outside_a2a?: boolean;
+  outside_caller?: boolean;
+  display_name?: string;
+  revoked?: boolean;
   card_url?: string;
   card_status?: string;
   card_status_label?: string;
@@ -578,6 +583,37 @@ export interface A2AAgent {
   card_hash?: string;
   failure_reason?: string | null;
   max_label?: string;
+}
+
+export interface ExposedAgentRecord {
+  agent_id: string;
+  name: string;
+  description: string;
+  files_read: string[];
+  files_write: string[];
+  tools: string[];
+  network: string[];
+  max_reply_label: string;
+  exposed: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutsideCallerRecord {
+  caller_id: string;
+  display_name: string;
+  allowed_agents: string[];
+  ceiling?: {
+    files_read?: string[];
+    files_write?: string[];
+    tools?: string[];
+    network?: string[];
+  } | null;
+  max_open_tasks: number;
+  revoked: boolean;
+  revoked_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface A2AThread {
@@ -637,5 +673,13 @@ export interface A2AJobResponse {
   threads: A2AThread[];
   messages: A2AMessage[];
   pending_approvals: A2APendingApproval[];
+  inbound_a2a?: {
+    a2a_task_id: string;
+    context_id: string;
+    caller_id: string;
+    caller_display_name: string;
+    state: string;
+    reply_release_state?: string | null;
+  } | null;
 }
 
