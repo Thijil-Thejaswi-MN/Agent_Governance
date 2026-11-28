@@ -2867,7 +2867,9 @@ def create_app(
 
     # Include Governance Layer API
     from ..governance.api import governance_router
+    from ..governance.inbound_a2a import a2a_inbound_router
     app.include_router(governance_router, prefix="/api/governance", tags=["governance"])
+    app.include_router(a2a_inbound_router, tags=["a2a-inbound"])
 
     return app
 

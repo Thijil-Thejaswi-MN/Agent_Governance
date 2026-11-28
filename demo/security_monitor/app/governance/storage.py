@@ -12,6 +12,7 @@ import asyncio
 import collections
 import datetime
 import hashlib
+import hmac
 import logging
 import threading
 import time
@@ -451,6 +452,72 @@ class GovernanceStorage:
                     updated_at TEXT NOT NULL
                 )
             """)
+
+            # 17. Exposed Agents for Inbound A2A v1.0 (admin-marked with inbound ceilings)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS exposed_agents (
+                    agent_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    files_read_json TEXT NOT NULL DEFAULT '[]',
+                    files_write_json TEXT NOT NULL DEFAULT '[]',
+                    tools_json TEXT NOT NULL DEFAULT '[]',
+                    network_json TEXT NOT NULL DEFAULT '[]',
+                    max_reply_label TEXT NOT NULL DEFAULT 'internal',
+                    exposed INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # 18. Outside Callers for Inbound A2A v1.0 (admin-created, token hash only)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS outside_callers (
+                    caller_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    allowed_agents_json TEXT NOT NULL DEFAULT '[]',
+                    ceiling_json TEXT,
+                    max_open_tasks INTEGER NOT NULL DEFAULT 4,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # 19. Inbound A2A Context Ownership ((caller_id, agent_id) -> context_id)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS a2a_contexts (
+                    context_id TEXT PRIMARY KEY,
+                    caller_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            # 20. Inbound A2A Tasks (maps external A2A v1.0 task_id <-> governed gov_task_id)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS inbound_a2a_tasks (
+                    a2a_task_id TEXT PRIMARY KEY,
+                    context_id TEXT NOT NULL,
+                    caller_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    gov_task_id TEXT,
+                    request_text TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'TASK_STATE_SUBMITTED',
+                    status_message TEXT,
+                    reply_text TEXT,
+                    held_reply_text TEXT,
+                    held_request_id TEXT,
+                    reply_release_state TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_inbound_a2a_caller ON inbound_a2a_tasks(caller_id, agent_id)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_inbound_a2a_gov ON inbound_a2a_tasks(gov_task_id)")
 
             # 13. Delegation Tokens (A2A tokens held server-side only)
             cursor.execute("""
@@ -2004,3 +2071,328 @@ class GovernanceStorage:
             )
             conn.commit()
         return self.get_task_context_label(task_id)
+
+    # --- Exposed Agents (Inbound A2A v1.0) ---
+
+    @staticmethod
+    def _row_to_exposed_agent(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "agent_id": r["agent_id"],
+            "name": r["name"],
+            "description": r["description"],
+            "skills": json.loads(r["skills_json"] or "[]"),
+            "files_read": json.loads(r["files_read_json"] or "[]"),
+            "files_write": json.loads(r["files_write_json"] or "[]"),
+            "tools": json.loads(r["tools_json"] or "[]"),
+            "network": json.loads(r["network_json"] or "[]"),
+            "max_reply_label": r["max_reply_label"] or "internal",
+            "exposed": bool(r["exposed"]),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def save_exposed_agent(self, rec: dict[str, Any]) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        created_at = rec.get("created_at") or now_utc
+        updated_at = rec.get("updated_at") or now_utc
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO exposed_agents (
+                    agent_id, name, description, skills_json,
+                    files_read_json, files_write_json, tools_json, network_json,
+                    max_reply_label, exposed, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    name=excluded.name,
+                    description=excluded.description,
+                    skills_json=excluded.skills_json,
+                    files_read_json=excluded.files_read_json,
+                    files_write_json=excluded.files_write_json,
+                    tools_json=excluded.tools_json,
+                    network_json=excluded.network_json,
+                    max_reply_label=excluded.max_reply_label,
+                    exposed=excluded.exposed,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    rec["agent_id"],
+                    rec.get("name") or rec["agent_id"],
+                    rec.get("description") or "",
+                    json.dumps(list(rec.get("skills") or [])),
+                    json.dumps(list(rec.get("files_read") or [])),
+                    json.dumps(list(rec.get("files_write") or [])),
+                    json.dumps(list(rec.get("tools") or [])),
+                    json.dumps(list(rec.get("network") or [])),
+                    rec.get("max_reply_label") or "internal",
+                    1 if rec.get("exposed", True) else 0,
+                    created_at,
+                    updated_at,
+                ),
+            )
+            conn.commit()
+
+    def get_exposed_agent(self, agent_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM exposed_agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            return self._row_to_exposed_agent(r) if r else None
+
+    def list_exposed_agents(self, include_unexposed: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM exposed_agents"
+        if not include_unexposed:
+            query += " WHERE exposed = 1"
+        query += " ORDER BY agent_id ASC"
+        with self.get_connection() as conn:
+            rows = conn.execute(query).fetchall()
+            return [self._row_to_exposed_agent(r) for r in rows]
+
+    def unexpose_agent(self, agent_id: str) -> dict[str, Any] | None:
+        existing = self.get_exposed_agent(agent_id)
+        if not existing:
+            return None
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE exposed_agents SET exposed = 0, updated_at = ? WHERE agent_id = ?",
+                (now_utc, agent_id),
+            )
+            conn.commit()
+        return self.get_exposed_agent(agent_id)
+
+    # --- Outside Callers (Inbound A2A v1.0) ---
+
+    @staticmethod
+    def _row_to_outside_caller(r: sqlite3.Row, include_hash: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "caller_id": r["caller_id"],
+            "display_name": r["display_name"],
+            "allowed_agents": json.loads(r["allowed_agents_json"] or "[]"),
+            "ceiling": json.loads(r["ceiling_json"]) if r["ceiling_json"] else None,
+            "max_open_tasks": int(r["max_open_tasks"] if r["max_open_tasks"] is not None else 4),
+            "revoked": bool(r["revoked"]),
+            "revoked_at": r["revoked_at"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+        if include_hash:
+            out["token_hash"] = r["token_hash"]
+        return out
+
+    def save_outside_caller(self, rec: dict[str, Any]) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        created_at = rec.get("created_at") or now_utc
+        updated_at = rec.get("updated_at") or now_utc
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO outside_callers (
+                    caller_id, display_name, token_hash, allowed_agents_json,
+                    ceiling_json, max_open_tasks, revoked, revoked_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(caller_id) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    token_hash=excluded.token_hash,
+                    allowed_agents_json=excluded.allowed_agents_json,
+                    ceiling_json=excluded.ceiling_json,
+                    max_open_tasks=excluded.max_open_tasks,
+                    revoked=excluded.revoked,
+                    revoked_at=excluded.revoked_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    rec["caller_id"],
+                    rec["display_name"],
+                    rec["token_hash"],
+                    json.dumps(list(rec.get("allowed_agents") or [])),
+                    json.dumps(rec["ceiling"]) if rec.get("ceiling") is not None else None,
+                    int(rec.get("max_open_tasks", 4)),
+                    1 if rec.get("revoked") else 0,
+                    rec.get("revoked_at"),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            conn.commit()
+
+    def get_outside_caller(self, caller_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM outside_callers WHERE caller_id = ?", (caller_id,)).fetchone()
+            return self._row_to_outside_caller(r, include_hash=False) if r else None
+
+    def list_outside_callers(self, include_revoked: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM outside_callers"
+        if not include_revoked:
+            query += " WHERE revoked = 0"
+        query += " ORDER BY caller_id ASC"
+        with self.get_connection() as conn:
+            rows = conn.execute(query).fetchall()
+            return [self._row_to_outside_caller(r, include_hash=False) for r in rows]
+
+    def authenticate_outside_caller(self, raw_token: str) -> dict[str, Any] | None:
+        """Hashes raw_token and compares in constant time against non-revoked outside callers."""
+        if not raw_token or not str(raw_token).strip():
+            return None
+        presented_hash = hashlib.sha256(str(raw_token).strip().encode("utf-8")).hexdigest()
+        matched: dict[str, Any] | None = None
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM outside_callers").fetchall()
+        for r in rows:
+            stored_hash = str(r["token_hash"] or "")
+            if hmac.compare_digest(stored_hash, presented_hash):
+                if not bool(r["revoked"]):
+                    matched = self._row_to_outside_caller(r, include_hash=False)
+                else:
+                    matched = None
+        return matched
+
+    def revoke_outside_caller(self, caller_id: str) -> dict[str, Any] | None:
+        existing = self.get_outside_caller(caller_id)
+        if not existing:
+            return None
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE outside_callers SET revoked = 1, revoked_at = ?, updated_at = ? WHERE caller_id = ?",
+                (now_utc, now_utc, caller_id),
+            )
+            conn.commit()
+        return self.get_outside_caller(caller_id)
+
+    # --- Inbound A2A Contexts & Tasks ---
+
+    def get_a2a_context(self, context_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM a2a_contexts WHERE context_id = ?", (context_id,)).fetchone()
+            if not r:
+                return None
+            return {
+                "context_id": r["context_id"],
+                "caller_id": r["caller_id"],
+                "agent_id": r["agent_id"],
+                "created_at": r["created_at"],
+            }
+
+    def save_a2a_context(self, context_id: str, caller_id: str, agent_id: str) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO a2a_contexts (context_id, caller_id, agent_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(context_id) DO NOTHING
+                """,
+                (context_id, caller_id, agent_id, now_utc),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _row_to_inbound_a2a_task(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "a2a_task_id": r["a2a_task_id"],
+            "context_id": r["context_id"],
+            "caller_id": r["caller_id"],
+            "agent_id": r["agent_id"],
+            "gov_task_id": r["gov_task_id"],
+            "request_text": r["request_text"],
+            "state": r["state"],
+            "status_message": r["status_message"],
+            "reply_text": r["reply_text"],
+            "held_reply_text": r["held_reply_text"],
+            "held_request_id": r["held_request_id"],
+            "reply_release_state": r["reply_release_state"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def save_inbound_a2a_task(self, rec: dict[str, Any]) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        created_at = rec.get("created_at") or now_utc
+        updated_at = rec.get("updated_at") or now_utc
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO inbound_a2a_tasks (
+                    a2a_task_id, context_id, caller_id, agent_id, gov_task_id,
+                    request_text, state, status_message, reply_text, held_reply_text,
+                    held_request_id, reply_release_state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(a2a_task_id) DO UPDATE SET
+                    gov_task_id=coalesce(excluded.gov_task_id, inbound_a2a_tasks.gov_task_id),
+                    state=excluded.state,
+                    status_message=excluded.status_message,
+                    reply_text=excluded.reply_text,
+                    held_reply_text=excluded.held_reply_text,
+                    held_request_id=excluded.held_request_id,
+                    reply_release_state=excluded.reply_release_state,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    rec["a2a_task_id"],
+                    rec["context_id"],
+                    rec["caller_id"],
+                    rec["agent_id"],
+                    rec.get("gov_task_id"),
+                    rec.get("request_text") or "",
+                    rec.get("state") or "TASK_STATE_SUBMITTED",
+                    rec.get("status_message"),
+                    rec.get("reply_text"),
+                    rec.get("held_reply_text"),
+                    rec.get("held_request_id"),
+                    rec.get("reply_release_state"),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            conn.commit()
+
+    def get_inbound_a2a_task(self, a2a_task_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT * FROM inbound_a2a_tasks WHERE a2a_task_id = ?", (a2a_task_id,)
+            ).fetchone()
+            return self._row_to_inbound_a2a_task(r) if r else None
+
+    def get_inbound_a2a_task_by_gov_id(self, gov_task_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT * FROM inbound_a2a_tasks WHERE gov_task_id = ?", (gov_task_id,)
+            ).fetchone()
+            return self._row_to_inbound_a2a_task(r) if r else None
+
+    def list_inbound_a2a_tasks(
+        self,
+        *,
+        caller_id: str | None = None,
+        agent_id: str | None = None,
+        context_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if caller_id is not None:
+            clauses.append("caller_id = ?")
+            params.append(caller_id)
+        if agent_id is not None:
+            clauses.append("agent_id = ?")
+            params.append(agent_id)
+        if context_id is not None:
+            clauses.append("context_id = ?")
+            params.append(context_id)
+        sql = "SELECT * FROM inbound_a2a_tasks"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC"
+        with self.get_connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_inbound_a2a_task(r) for r in rows]
+
+    def count_open_inbound_a2a_tasks(self, caller_id: str) -> int:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM inbound_a2a_tasks
+                WHERE caller_id = ?
+                  AND state IN ('TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING', 'TASK_STATE_AUTH_REQUIRED')
+                """,
+                (caller_id,),
+            ).fetchone()
+            return int(r["cnt"] if r else 0)

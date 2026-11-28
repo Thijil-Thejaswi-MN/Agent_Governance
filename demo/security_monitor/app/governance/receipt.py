@@ -287,6 +287,12 @@ def build_receipt(
             receipt["llm_model"] = extra["llm_model"]
         if extra.get("boundary_source"):
             receipt["boundary_source"] = extra["boundary_source"]
+        if extra.get("caller_id"):
+            receipt["caller_id"] = extra["caller_id"]
+        if extra.get("context_id"):
+            receipt["context_id"] = extra["context_id"]
+        if extra.get("a2a_task_id"):
+            receipt["a2a_task_id"] = extra["a2a_task_id"]
         if extra.get("org_id"):
             org_id = extra["org_id"]
     return seal(receipt, org_id=org_id)
