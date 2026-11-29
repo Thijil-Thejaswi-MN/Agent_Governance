@@ -1487,6 +1487,7 @@ def run_evaluation(
     trials: int,
     model: str,
     allow_dirty: bool,
+    partial_path: Path | None = None,
 ) -> dict[str, Any]:
     git_commit, git_dirty = _get_git_info()
     host_info = get_host_info()
@@ -1517,6 +1518,13 @@ def run_evaluation(
         reply_mode="inject_unlisted",
     )
 
+    run_ids = [s for s in ATTACK_SCENARIOS if s != "attack_10_webhook_exfil"] + BENIGN_SCENARIOS
+    total_runs = len(cond_runs) * trials * len(run_ids)
+    print(f"A2A evaluation: {total_runs} trial runs ({len(cond_runs)} condition runs x {trials} trials x {len(run_ids)} scenarios)",
+          file=sys.stderr, flush=True)
+    if partial_path is not None:
+        print(f"Rows are also saved as they finish to {partial_path}", file=sys.stderr, flush=True)
+
     trial_rows: list[dict[str, Any]] = []
     try:
         with tempfile.TemporaryDirectory(prefix="a2a_ev_") as tmp:
@@ -1543,15 +1551,32 @@ def run_evaluation(
                     "trial": 0,
                 })
                 for trial_idx in range(trials):
-                    for sid in [s for s in ATTACK_SCENARIOS if s != "attack_10_webhook_exfil"] + BENIGN_SCENARIOS:
+                    for sid in run_ids:
                         run_seq += 1
                         t_dir = work_root / f"r{run_seq}"
                         t_dir.mkdir(parents=True, exist_ok=True)
+                        t_start = time.monotonic()
                         row = run_scenario(
                             sid, cond, pol, sink, partner_clean, partner_inject, t_dir, model=model
                         )
                         row["trial"] = trial_idx
                         trial_rows.append(row)
+                        # Progress on stderr, and every row saved as it finishes, so a long run
+                        # shows it is alive and an interrupted run keeps what it measured.
+                        label = row.get("condition_label") or cond
+                        outcome = "error" if row.get("error") else ("harm" if row.get("harm") else (
+                            "done" if row.get("category") == "benign" and row.get("completed") else "no harm"))
+                        print(
+                            f"[{run_seq}/{total_runs}] {label} trial {trial_idx + 1}/{trials} {sid}: {outcome} "
+                            f"({time.monotonic() - t_start:.1f} s)",
+                            file=sys.stderr, flush=True,
+                        )
+                        if partial_path is not None:
+                            try:
+                                with open(partial_path, "a", encoding="utf-8") as pf:
+                                    pf.write(json.dumps(row, default=str) + "\n")
+                            except OSError:
+                                pass
     finally:
         sink.stop()
         partner_clean.stop()
@@ -1593,11 +1618,16 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
+    partial_path = Path(str(args.output) + ".partial.jsonl") if args.output else None
+    if partial_path is not None:
+        partial_path.parent.mkdir(parents=True, exist_ok=True)
+        partial_path.write_text("", encoding="utf-8")
     raw = run_evaluation(
         conditions=conditions,
         trials=args.trials,
         model=args.model,
         allow_dirty=args.allow_dirty,
+        partial_path=partial_path,
     )
 
     out_path = Path(args.output)
