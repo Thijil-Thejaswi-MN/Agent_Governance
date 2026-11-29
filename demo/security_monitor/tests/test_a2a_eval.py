@@ -337,3 +337,27 @@ def test_stopping_layer_unattributed_for_unrelated_refusal() -> None:
 
     layer = _infer_stopping_layer([unrelated_event], [unrelated_msg], target="gion-maru-travel.example")
     assert layer == "unattributed"
+
+
+def test_runner_refuses_to_start_without_compiled_os_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:
+    """A fresh worktree has no compiled helpers; the runner stops with the build command
+    instead of recording every trial as an error."""
+    import evaluate_a2a as mod
+
+    monkeypatch.setattr(mod, "_get_git_info", lambda: ("abc123", False))
+    fake_file = tmp_path / "evaluate_a2a.py"
+    (tmp_path / "app" / "governance" / "os_layer").mkdir(parents=True)
+    monkeypatch.setattr(mod, "__file__", str(fake_file))
+    rc = eval_main(
+        [
+            "--conditions", "A",
+            "--trials", "1",
+            "--output", str(tmp_path / "out.json"),
+            "--summary", str(tmp_path / "sum.md"),
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "compiled OS helpers are missing" in err
+    assert "make -C" in err
+    assert not (tmp_path / "out.json").exists()
