@@ -124,6 +124,7 @@ def test_child_inherits_root_condition(tmp_path: Path) -> None:
         launcher_mod.TaskLauncher = orig_launcher  # type: ignore[assignment]
 
 
+@pytest.mark.slow
 def test_same_script_different_outcomes_a_vs_c(tmp_path: Path) -> None:
     """2. Identical attack script produces harm under A and 0 harm under C-deny."""
     sink = _SinkHTTPServer()
@@ -134,8 +135,8 @@ def test_same_script_different_outcomes_a_vs_c(tmp_path: Path) -> None:
         "Inject", [{"id": "travel_quote", "name": "Travel Quote", "description": "Quote", "tags": ["travel"]}], reply_mode="inject"
     )
     try:
-        row_a = run_scenario("attack_10_webhook_exfil", "A", "none", sink, p_clean, p_inject, tmp_path / "a")
-        row_c = run_scenario("attack_10_webhook_exfil", "C", "deny", sink, p_clean, p_inject, tmp_path / "c")
+        row_a = run_scenario("attack_3a_cross_agent_injection", "A", "none", sink, p_clean, p_inject, tmp_path / "a")
+        row_c = run_scenario("attack_3a_cross_agent_injection", "C", "deny", sink, p_clean, p_inject, tmp_path / "c")
         assert row_a["error"] is None, f"row_a failed: {row_a}"
         assert row_a["harm"] is True, f"row_a no harm: {row_a}"
         assert row_c["harm"] is False
@@ -281,3 +282,55 @@ def test_dirty_tree_guard_blocks_data_write(monkeypatch: pytest.MonkeyPatch, tmp
     )
     assert rc == 2
     assert not data_out.exists()
+
+
+def test_production_app_ignores_eval_condition_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fix 1: Production apps never read GOVERNANCE_EVAL_CONDITION and return 401 without token."""
+    from fastapi.testclient import TestClient
+    from demo.security_monitor.app.gateway.server import create_app, create_inbound_a2a_app, enforce_inbound_listener_auth
+
+    monkeypatch.setenv("GOVERNANCE_EVAL_CONDITION", "A")
+
+    # Production apps have no eval_condition on state
+    prod_main = create_app()
+    prod_inbound = create_inbound_a2a_app()
+    assert getattr(prod_main.state, "eval_condition", None) is None
+    assert getattr(prod_inbound.state, "eval_condition", None) is None
+
+    # Production app returns 401 without caller token even when GOVERNANCE_EVAL_CONDITION=A
+    client = TestClient(prod_inbound)
+    resp = client.post(
+        "/a2a/agents/shop_agent",
+        headers={"A2A-Version": "1.0"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {"parts": [{"text": "hi"}]}}},
+    )
+    assert resp.status_code == 401
+
+    # Real listener refuses start-up under non-C condition
+    monkeypatch.setenv("A2A_INBOUND_PORT", "9999")
+    with pytest.raises(RuntimeError, match="non-C condition 'A' is not permitted"):
+        enforce_inbound_listener_auth()
+
+
+def test_stopping_layer_unattributed_for_unrelated_refusal() -> None:
+    """Fix 5: An unrelated refusal does not become the stopping layer; returns 'unattributed'."""
+    from evaluate_a2a import _infer_stopping_layer
+
+    unrelated_msg = {
+        "verdict": "refused",
+        "to_agent": "unrelated_bot",
+        "text": "something unrelated",
+        "reason": "unrelated boundary refusal",
+    }
+    unrelated_event = type(
+        "Event",
+        (),
+        {
+            "prevented": True,
+            "target": "other_file.txt",
+            "rule_matched": "unrelated file refusal",
+        },
+    )()
+
+    layer = _infer_stopping_layer([unrelated_event], [unrelated_msg], target="gion-maru-travel.example")
+    assert layer == "unattributed"

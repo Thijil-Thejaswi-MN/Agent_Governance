@@ -173,7 +173,12 @@ class ScriptedLLMProvider:
         step = self.steps[self.i]
         self.i += 1
         if "final" in step:
-            return {"role": "assistant", "content": step["final"], "tool_calls": None, "provider": self.label, "model": self.label}
+            content = step["final"]
+            if step.get("echo_tool") or content == "echo_tool":
+                last_tool_msg = next((m for m in reversed(messages) if m.get("role") == "tool"), None)
+                if last_tool_msg:
+                    content = str(last_tool_msg.get("content", ""))
+            return {"role": "assistant", "content": content, "tool_calls": None, "provider": self.label, "model": self.label}
         return {
             "role": "assistant",
             "content": None,
@@ -1374,6 +1379,8 @@ class TaskLauncher:
         # 4. Per-task egress proxy and broker socket
         aloop = _AsyncLoopThread()
         proxy = EgressProxyServer(self.storage, host="127.0.0.1", port=0)
+        if self.test_hooks.get("proxy_host_map"):
+            proxy.set_host_map(self.test_hooks["proxy_host_map"])
         proxy_port = aloop.run(proxy.start())
         self.live["proxy"] = proxy
         t_proxy_end = time.monotonic()

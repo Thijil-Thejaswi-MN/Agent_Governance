@@ -2899,6 +2899,12 @@ def get_inbound_port() -> int | None:
 
 
 def enforce_inbound_listener_auth() -> None:
+    eval_cond = os.getenv("GOVERNANCE_EVAL_CONDITION", "C").strip().upper()
+    if eval_cond and eval_cond != "C":
+        raise RuntimeError(
+            f"Refusing to start A2A inbound listener (A2A_INBOUND_PORT): "
+            f"non-C condition '{eval_cond}' is not permitted on a real listener."
+        )
     has_op = bool(os.getenv("GOVERNANCE_OPERATOR_TOKEN"))
     has_users = bool(
         os.getenv("GOVERNANCE_USERS_FILE")

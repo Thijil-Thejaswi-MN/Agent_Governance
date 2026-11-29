@@ -5,6 +5,10 @@ import os
 import pytest
 
 
+def pytest_addoption(parser):
+    parser.addoption("--slow", action="store_true", default=False, help="run slow evaluation tests")
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
@@ -12,6 +16,7 @@ def pytest_configure(config):
         "built os_layer binaries, Landlock ABI >= 6, unprivileged user namespaces); skipped with the concrete host problems as the reason otherwise",
     )
     config.addinivalue_line("markers", "playwright: browser test; starts its own server (see playwright_server.py)")
+    config.addinivalue_line("markers", "slow: slow scenario execution test (skipped by default unless --slow is passed)")
 
 
 @functools.lru_cache(maxsize=1)
@@ -21,7 +26,11 @@ def os_layer_problems() -> tuple[str, ...]:
 
 
 def pytest_collection_modifyitems(config, items):
+    run_slow = config.getoption("--slow", False)
+    skip_slow = pytest.mark.skip(reason="slow test: pass --slow to run")
     for item in items:
+        if "slow" in item.keywords and not run_slow:
+            item.add_marker(skip_slow)
         if item.get_closest_marker("os_layer") and os_layer_problems():
             item.add_marker(pytest.mark.skip(reason="OS layer unavailable on this host: " + "; ".join(os_layer_problems())))
 

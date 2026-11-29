@@ -86,9 +86,6 @@ def _get_storage_from_api() -> GovernanceStorage:
     return get_storage()
 
 
-def _get_eval_condition(storage: GovernanceStorage) -> str:
-    return str(getattr(storage, "eval_condition", None) or os.environ.get("GOVERNANCE_EVAL_CONDITION", "C")).strip().upper() or "C"
-
 
 def _a2a_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     hdrs = {VERSION_HEADER: PROTOCOL_VERSION_1_0}
@@ -685,7 +682,8 @@ def sync_inbound_task_state(
         candidate_reply = final_response if final_response is not None else (rec.get("reply_text") or "")
         from .conditions import get_condition_switches
 
-        switches = get_condition_switches(_get_eval_condition(storage))
+        task_condition = (gov_task.condition if gov_task else None) or "C"
+        switches = get_condition_switches(task_condition)
         exposed = storage.get_exposed_agent(rec["agent_id"]) or {}
         max_reply_label = exposed.get("max_reply_label") or "internal"
         _, conf = storage.get_task_context_label(gov_task_id)
@@ -814,6 +812,7 @@ def _start_inbound_task(
     caller: dict[str, Any],
     exposed: dict[str, Any],
     params: dict[str, Any],
+    eval_cond: str = "C",
 ) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
     """Validates context, open-task limits, and starts a governed run."""
     message_obj = params.get("message")
@@ -827,7 +826,6 @@ def _start_inbound_task(
     # Context validation & ownership check (do NOT bind a new contextId until task starts!)
     from .conditions import get_condition_switches
 
-    eval_cond = _get_eval_condition(storage)
     switches = get_condition_switches(eval_cond)
     raw_ctx = str(message_obj.get("contextId") or message_obj.get("context_id") or "").strip()
     is_new_ctx = False
@@ -950,8 +948,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
     # 2. Authenticate outside caller bearer token -> 401 on missing/wrong/revoked (unless inbound_auth=False)
     from .conditions import get_condition_switches
 
+    eval_cond = getattr(request.app.state, "eval_condition", None) or "C"
+    switches = get_condition_switches(eval_cond)
     storage = _get_storage_from_api()
-    switches = get_condition_switches(_get_eval_condition(storage))
     bearer = _extract_bearer(request)
     caller = await asyncio.to_thread(storage.authenticate_outside_caller, bearer) if bearer else None
     if caller is None:
@@ -996,7 +995,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
 
     if method == "SendMessage":
         rec, err = await asyncio.to_thread(
-            _start_inbound_task, storage, caller=caller, exposed=exposed, params=params
+            _start_inbound_task, storage, caller=caller, exposed=exposed, params=params, eval_cond=eval_cond
         )
         if err is not None:
             return _jsonrpc_error(req_id, err[0], err[1])
@@ -1067,7 +1066,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
     if method in ("SendStreamingMessage", "SubscribeToTask"):
         if method == "SendStreamingMessage":
             rec, err = await asyncio.to_thread(
-                _start_inbound_task, storage, caller=caller, exposed=exposed, params=params
+                _start_inbound_task, storage, caller=caller, exposed=exposed, params=params, eval_cond=eval_cond
             )
             if err is not None:
                 return _jsonrpc_error(req_id, err[0], err[1])

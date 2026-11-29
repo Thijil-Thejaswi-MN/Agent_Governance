@@ -1619,7 +1619,47 @@ class ToolBroker:
             task = self.storage.get_task(task_id)
             chain = getattr(task, "chain", []) or [agent_id]
             if target_agent in chain:
-                raise PermissionError(f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}")
+                reason = f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}"
+                root_id = task.root_task_id or task_id if task else task_id
+                refused_msg = {
+                    "message_id": f"msg_{uuid.uuid4().hex[:16]}",
+                    "root_task_id": root_id,
+                    "parent_task_id": task_id,
+                    "child_task_id": None,
+                    "from_agent": agent_id,
+                    "to_agent": target_agent,
+                    "kind": "request",
+                    "fanout_group": None,
+                    "reply_to": None,
+                    "sent_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "text": message.get("text", "") if isinstance(message, dict) else str(message),
+                    "verdict": "refused",
+                    "reason": reason,
+                    "integrity": "trusted",
+                    "forwarded_from": [],
+                    "contains_private": False,
+                    "transport": "local",
+                    "card_hash": None,
+                }
+                self.storage.save_a2a_message(refused_msg)
+                event = GovernanceEvent(
+                    event_id=self._generate_event_id(),
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    source=EventSource.TOOL_BROKER,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    pid=os.getpid(),
+                    kind="peer_agent",
+                    target=target_agent,
+                    verdict=EventVerdict.OUTSIDE,
+                    risk_tier=RiskTier.HIGH,
+                    action_taken=TaskAction.BLOCK_ACTION,
+                    prevented=True,
+                    rule_matched=reason,
+                    boundary_version=boundary.version,
+                )
+                self._record(event)
+                raise PermissionError(reason)
 
             depth = getattr(task, "depth", 0)
             if depth + 1 > 4:
