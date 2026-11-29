@@ -1611,7 +1611,8 @@ def run_evaluation(
         "trials_per_scenario": trials,
         "host": host_info.get("hostname", platform.node()),
         "kernel": host_info.get("kernel", platform.release()),
-        "sensor": host_info.get("sensor", "unknown"),
+        # The sensor the run was asked to use (GOVERNANCE_SENSOR); "auto" when unset.
+        "sensor": os.environ.get("GOVERNANCE_SENSOR", "").strip() or "auto",
         "a2a_sdk_version": _get_a2a_sdk_version(),
         "condition_switches": cond_switches,
     }
