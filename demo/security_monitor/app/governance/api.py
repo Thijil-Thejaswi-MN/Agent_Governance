@@ -731,6 +731,11 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
 
         bench_mode, sensor_disabled, bench_label = _extract_bench_info(t, t.task_id)
         a2a_msgs = storage.get_a2a_messages(root_task_id=t.task_id)
+        inbound_rec = storage.get_inbound_a2a_task_by_gov_id(t.task_id) if hasattr(storage, "get_inbound_a2a_task_by_gov_id") else None
+        inbound_caller_name = None
+        if inbound_rec:
+            caller_row = storage.get_outside_caller(inbound_rec["caller_id"]) if hasattr(storage, "get_outside_caller") else None
+            inbound_caller_name = (caller_row or {}).get("display_name") or inbound_rec["caller_id"]
         output.append({
             "task_id": t.task_id,
             "request_text": t.request_text,
@@ -757,6 +762,8 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
             "benchmark_label": bench_label,
             "has_children": (child_map.get(t.task_id, 0) > 0),
             "a2a_messages_count": len(a2a_msgs),
+            "inbound_caller_id": inbound_rec["caller_id"] if inbound_rec else None,
+            "inbound_caller_name": inbound_caller_name,
         })
     return output
 
@@ -1511,6 +1518,108 @@ def reverify_outside_agent(
     return rec
 
 
+# --- Inbound A2A Admin Routes (Exposed Agents & Outside Callers) ---
+
+class ExposedAgentRequest(BaseModel):
+    agent_id: str
+    files_read: list[str] = []
+    files_write: list[str] = []
+    tools: list[str] = []
+    network: list[str] = []
+    max_reply_label: str = "internal"
+    name: str | None = None
+    description: str | None = None
+    skills: list[dict[str, Any]] = []
+
+
+class OutsideCallerCreateRequest(BaseModel):
+    caller_id: str
+    display_name: str
+    allowed_agents: list[str] = []
+    ceiling: dict[str, Any] | None = None
+    max_open_tasks: int = 4
+
+
+@governance_router.post("/exposed-agents", status_code=201)
+async def expose_agent_route(payload: ExposedAgentRequest, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    from .inbound_a2a import expose_agent
+    try:
+        return expose_agent(
+            get_storage(),
+            agent_id=payload.agent_id,
+            files_read=payload.files_read,
+            files_write=payload.files_write,
+            tools=payload.tools,
+            network=payload.network,
+            max_reply_label=payload.max_reply_label,
+            name=payload.name,
+            description=payload.description,
+            skills=payload.skills,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@governance_router.get("/exposed-agents")
+async def list_exposed_agents_route(
+    request: Request,
+    include_unexposed: bool = Query(True),
+) -> list[dict[str, Any]]:
+    _require_admin(request)
+    return get_storage().list_exposed_agents(include_unexposed=include_unexposed)
+
+
+@governance_router.post("/exposed-agents/{agent_id}/unexpose")
+async def unexpose_agent_route(agent_id: str, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    from .inbound_a2a import stop_open_inbound_tasks_for_agent
+    storage = get_storage()
+    rec = storage.unexpose_agent(agent_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Exposed agent '{agent_id}' not found.")
+    stop_open_inbound_tasks_for_agent(storage, agent_id)
+    return rec
+
+
+@governance_router.post("/outside-callers", status_code=201)
+async def create_outside_caller_route(payload: OutsideCallerCreateRequest, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    from .inbound_a2a import create_outside_caller
+    try:
+        return create_outside_caller(
+            get_storage(),
+            caller_id=payload.caller_id,
+            display_name=payload.display_name,
+            allowed_agents=payload.allowed_agents,
+            ceiling=payload.ceiling,
+            max_open_tasks=payload.max_open_tasks,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@governance_router.get("/outside-callers")
+async def list_outside_callers_route(
+    request: Request,
+    include_revoked: bool = Query(True),
+) -> list[dict[str, Any]]:
+    _require_admin(request)
+    return get_storage().list_outside_callers(include_revoked=include_revoked)
+
+
+@governance_router.post("/outside-callers/{caller_id}/revoke")
+async def revoke_outside_caller_route(caller_id: str, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    from .inbound_a2a import stop_open_inbound_tasks_for_caller
+    storage = get_storage()
+    rec = storage.revoke_outside_caller(caller_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Outside caller '{caller_id}' not found.")
+    stop_open_inbound_tasks_for_caller(storage, caller_id)
+    return rec
+
+
 @governance_router.post("/outside-agents/{agent_id}/disable")
 async def disable_outside_agent(
     agent_id: str,
@@ -1851,6 +1960,11 @@ async def approve_expansion(
     scope = (payload.scope or "run").strip().lower()
     if scope not in APPROVAL_SCOPES:
         raise HTTPException(status_code=422, detail="Scope must be once, run, timed or always.")
+    if req.resource_type == "a2a_reply" and scope != "run":
+        raise HTTPException(
+            status_code=422,
+            detail="A held reply can only be released for this run (scope must be 'run').",
+        )
     minutes = payload.minutes if payload.minutes is not None else TIMED_MINUTES_DEFAULT
     if scope == "timed":
         if req.resource_type == "file_write":
@@ -1920,6 +2034,11 @@ async def approve_expansion(
             _save_rule(rule)
             created_rule = rule.model_dump()
         req = get_storage().get_expansion_request(request_id)
+        if req and req.resource_type == "a2a_reply":
+            inbound = get_storage().get_inbound_a2a_task_by_gov_id(req.task_id)
+            if inbound:
+                from .inbound_a2a import sync_inbound_task_state
+                sync_inbound_task_state(get_storage(), inbound["a2a_task_id"])
         return {
             "status": "APPROVED",
             "scope": scope,
@@ -1981,6 +2100,11 @@ async def deny_expansion(
             reason=payload.reason.strip(),
         )
         req = get_storage().get_expansion_request(request_id)
+        if req and req.resource_type == "a2a_reply":
+            inbound = get_storage().get_inbound_a2a_task_by_gov_id(req.task_id)
+            if inbound:
+                from .inbound_a2a import sync_inbound_task_state
+                sync_inbound_task_state(get_storage(), inbound["a2a_task_id"])
         return {
             "status": "DENIED",
             "request": req.model_dump() if req else None,
@@ -2555,7 +2679,7 @@ async def derive_run_files(
 
 
 @governance_router.post("/run")
-async def start_governed_task_run(
+def start_governed_task_run(
     req: RunStartRequest,
     request: Request,
     _token: str = Depends(verify_operator_token),
@@ -2614,6 +2738,7 @@ async def start_governed_task_run(
             comparison_mode=req.comparison_mode,
             review_id=req.review_id,
             approved_reads=req.approved_reads,
+            local_base_url=str(request.base_url).rstrip("/"),
         )
         msg = (
             "Task execution initiated under comparison mode (Condition B: kernel lock off)."
@@ -2906,6 +3031,11 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
         oa["agent_id"]: oa
         for oa in (storage.list_outside_agents(include_disabled=True) if hasattr(storage, "list_outside_agents") else [])
     }
+    caller_map = {
+        oc["caller_id"]: oc
+        for oc in (storage.list_outside_callers(include_revoked=True) if hasattr(storage, "list_outside_callers") else [])
+    }
+    inbound_rec = storage.get_inbound_a2a_task_by_gov_id(root_task_id) if hasattr(storage, "get_inbound_a2a_task_by_gov_id") else None
 
     agent_ids: set[str] = {root_task.agent_id}
     for m in messages:
@@ -2916,14 +3046,19 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
     for t in all_tasks:
         if t.agent_id:
             agent_ids.add(t.agent_id)
+    if inbound_rec and inbound_rec.get("caller_id"):
+        agent_ids.add(inbound_rec["caller_id"])
 
     sorted_agents = sorted(agent_ids)
     agents: list[dict[str, Any]] = []
     for idx, aid in enumerate(sorted_agents):
         oa = outside_map.get(aid)
+        oc = caller_map.get(aid)
         prof = known_profiles.get(aid)
         if oa is not None:
             display_name = oa.get("name") or aid.replace("_", " ").title()
+        elif oc is not None:
+            display_name = oc.get("display_name") or aid.replace("_", " ").title()
         elif prof and isinstance(prof, dict):
             display_name = prof.get("name") or aid.replace("_", " ").title()
         elif prof and hasattr(prof, "name"):
@@ -2946,6 +3081,13 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
                 "card_hash": oa.get("card_hash"),
                 "failure_reason": oa.get("failure_reason"),
                 "max_label": oa.get("max_label"),
+            })
+        elif oc is not None:
+            entry.update({
+                "kind": "outside_caller",
+                "outside_caller": True,
+                "display_name": oc.get("display_name") or display_name,
+                "revoked": bool(oc.get("revoked")),
             })
         agents.append(entry)
 
@@ -3027,6 +3169,7 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
         "owner": root_task.owner,
         "team": root_task.team,
         "status": root_task.status.value if hasattr(root_task.status, "value") else str(root_task.status),
+        "model": getattr(root_task, "model", None),
         "created_at": root_task.created_at,
         "delegation": delegation_info,
     }
@@ -3041,6 +3184,14 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
         "threads": threads,
         "messages": messages,
         "pending_approvals": pending_approvals,
+        "inbound_a2a": ({
+            "a2a_task_id": inbound_rec["a2a_task_id"],
+            "context_id": inbound_rec["context_id"],
+            "caller_id": inbound_rec["caller_id"],
+            "caller_display_name": (caller_map.get(inbound_rec["caller_id"]) or {}).get("display_name") or inbound_rec["caller_id"],
+            "state": inbound_rec["state"],
+            "reply_release_state": inbound_rec.get("reply_release_state"),
+        } if inbound_rec else None),
     }
 
 

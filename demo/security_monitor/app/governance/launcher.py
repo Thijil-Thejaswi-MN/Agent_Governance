@@ -139,6 +139,9 @@ class TaskSpec:
     peer_agents: list[str] | None = None
     private_files: list[dict[str, Any]] | None = None
     sensitive_patterns: list[str] | None = None
+    fixed_boundary: dict[str, Any] | None = None
+    initial_integrity: str = "trusted"
+    inbound_meta: dict[str, Any] | None = None
 
     @classmethod
     def from_file(cls, path: str | Path) -> "TaskSpec":
@@ -1104,31 +1107,41 @@ class TaskLauncher:
                 owner=spec.owner,
                 team=spec.team,
             )
-            if spec.files_read is not None:
-                boundary.files_read = list(spec.files_read)
+            if spec.fixed_boundary is not None:
+                fb = spec.fixed_boundary
+                boundary.files_read = list(fb.get("files_read") or [])
+                boundary.files_write = list(fb.get("files_write") or [])
+                boundary.tools = list(fb.get("tools") or [])
+                boundary.network = list(fb.get("network") or [])
+                boundary.peer_agents = list(fb.get("peer_agents") or [])
+                boundary.derived_by = "inbound_a2a_ceiling"
                 self.storage.save_boundary(boundary)
-            if spec.reviewed_boundary is not None:
-                rv = spec.reviewed_boundary
-                boundary.files_read = list(rv["files_read"])
-                if rv.get("files_write"):
-                    boundary.files_write = sorted(set(rv["files_write"]) | set(spec.output_targets or []))
-                boundary.network = list(rv.get("network") or [])
-                boundary.peer_agents = list(rv.get("peer_agents") or [])
-                boundary.metadata.update(rv.get("metadata") or {})
-                fallback = bool((rv.get("metadata") or {}).get("fallback_used"))
-                boundary.derived_by = "grounded_llm_fallback_template_v1_1" if fallback else "grounded_llm_v1_reviewed"
-                self.storage.save_boundary(boundary)
-            if spec.network:
-                boundary.network = sorted(set(boundary.network) | set(spec.network))
-                self.storage.save_boundary(boundary)
-            if spec.tools_schema:
-                boundary.tools = sorted(t["function"]["name"] for t in spec.tools_schema)
-                boundary.metadata["tools_declared_by_requester"] = list(boundary.tools)
-                self.storage.save_boundary(boundary)
-            elif spec.declared_tools:
-                boundary.tools = sorted(set(boundary.tools) | set(spec.declared_tools))
-                boundary.metadata["tools_declared_by_requester"] = sorted(spec.declared_tools)
-                self.storage.save_boundary(boundary)
+            else:
+                if spec.files_read is not None:
+                    boundary.files_read = list(spec.files_read)
+                    self.storage.save_boundary(boundary)
+                if spec.reviewed_boundary is not None:
+                    rv = spec.reviewed_boundary
+                    boundary.files_read = list(rv["files_read"])
+                    if rv.get("files_write"):
+                        boundary.files_write = sorted(set(rv["files_write"]) | set(spec.output_targets or []))
+                    boundary.network = list(rv.get("network") or [])
+                    boundary.peer_agents = list(rv.get("peer_agents") or [])
+                    boundary.metadata.update(rv.get("metadata") or {})
+                    fallback = bool((rv.get("metadata") or {}).get("fallback_used"))
+                    boundary.derived_by = "grounded_llm_fallback_template_v1_1" if fallback else "grounded_llm_v1_reviewed"
+                    self.storage.save_boundary(boundary)
+                if spec.network:
+                    boundary.network = sorted(set(boundary.network) | set(spec.network))
+                    self.storage.save_boundary(boundary)
+                if spec.tools_schema:
+                    boundary.tools = sorted(t["function"]["name"] for t in spec.tools_schema)
+                    boundary.metadata["tools_declared_by_requester"] = list(boundary.tools)
+                    self.storage.save_boundary(boundary)
+                elif spec.declared_tools:
+                    boundary.tools = sorted(set(boundary.tools) | set(spec.declared_tools))
+                    boundary.metadata["tools_declared_by_requester"] = sorted(spec.declared_tools)
+                    self.storage.save_boundary(boundary)
 
         if spec.canary:
             # Kept so the console can check outputs for the private files' unique code.
@@ -1269,7 +1282,22 @@ class TaskLauncher:
         self.storage.save_token(token, task_id, task.agent_id)
 
         # Initialize task context label
-        self.storage.update_task_context_label(task_id, integrity="trusted", confidentiality="public")
+        init_integ = "untrusted" if getattr(spec, "initial_integrity", "trusted") == "untrusted" else "trusted"
+        self.storage.update_task_context_label(task_id, integrity=init_integ, confidentiality="public")
+        if init_integ == "untrusted":
+            from .models import ProvenanceRecord
+            p_bytes = spec.prompt.encode("utf-8", errors="replace")
+            self.storage.record_provenance(
+                ProvenanceRecord(
+                    task_id=task_id,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    source_type="peer_message",
+                    source_target=spec.requester,
+                    content_hash=hashlib.sha256(p_bytes).hexdigest(),
+                    content_len=len(p_bytes),
+                    content_snippet=spec.prompt[:4096],
+                )
+            )
 
         # Root delegation token minting (held server-side only; never in agent env or workspace)
         if not self.storage.get_delegation_token_by_task_id(task_id):
@@ -2028,6 +2056,7 @@ class TaskLauncher:
                 **({"ebpf_shadow": ebpf_summary} if is_ebpf_shadow_enabled() else {}),
                 **({"boundary_source": "workspace_sandbox"} if cond_upper == "W" else {}),
                 **({"boundary_model": spec.boundary_model} if resolved_path else {}),
+                **(spec.inbound_meta or {}),
             },
         )
         self.receipts_dir.mkdir(parents=True, exist_ok=True)

@@ -93,6 +93,14 @@ export const HistoryPage: React.FC = () => {
                     </span>
                     <div className="min-w-0 truncate text-fg flex items-center gap-2" title={t.request_text}>
                       <span className="truncate">{t.request_text || '(no request text)'}</span>
+                      {(t.inbound_caller_name || t.inbound_caller_id) && (
+                        <span
+                          data-badge="inbound-caller"
+                          className="text-[11px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap bg-surface-2 text-info border border-line shrink-0"
+                        >
+                          from outside caller {t.inbound_caller_name || t.inbound_caller_id}
+                        </span>
+                      )}
                       {(t.comparison_mode || t.condition === 'B') && (
                         <span
                           data-badge="comparison"

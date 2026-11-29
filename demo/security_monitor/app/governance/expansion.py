@@ -434,8 +434,8 @@ class ExpansionService:
             source_label="enforced",
         )
 
-        if req.resource_type == "flow":
-            # A data-flow OK lets one action through; it adds nothing to the boundary.
+        if req.resource_type in ("flow", "a2a_reply"):
+            # A data-flow OK or held-reply release lets one action/reply through; it adds nothing to the boundary.
             return self.storage.get_boundary(req.task_id)
         return self._apply_boundary_expansion(req)
 

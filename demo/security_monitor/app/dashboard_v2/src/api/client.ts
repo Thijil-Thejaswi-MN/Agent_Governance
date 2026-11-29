@@ -181,6 +181,8 @@ export const api = {
 
   // Inventory & Alerts
   getInventory: () => request<AgentInventoryItem[]>(`${API_BASE}/inventory`),
+  getExposedAgents: () => request<import('../types').ExposedAgentRecord[]>(`${API_BASE}/exposed-agents`),
+  getOutsideCallers: () => request<import('../types').OutsideCallerRecord[]>(`${API_BASE}/outside-callers`),
   getFleetSummary: () => request<FleetSummary>(`${API_BASE}/fleet/summary`),
   getAlerts: () => request<any[]>(`${API_BASE}/alerts`),
   getConfig: () => request<{ system_mode: string; provenance_enabled: boolean }>(`${API_BASE}/config`),

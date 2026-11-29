@@ -1045,11 +1045,19 @@ class ToolBroker:
         return {"allowed": True, "rule_matched": eval_res.rule_matched}
 
     def _flow_rules_apply(self, task_id: str, boundary: TaskBoundary | None) -> bool:
-        """The two data-flow rules apply to multi-agent jobs only: a task that was delegated
-        (it has a parent) or one that may call other agents. Single-agent tasks behave as before."""
+        """The two data-flow rules apply to multi-agent jobs and inbound A2A tasks:
+        a task that was delegated (it has a parent), one that may call other agents,
+        or a task started by an outside caller. Single-agent local tasks behave as before."""
         task_rec = self.storage.get_task(task_id)
-        if task_rec is not None and getattr(task_rec, "parent_task_id", None):
-            return True
+        if task_rec is not None:
+            if getattr(task_rec, "parent_task_id", None):
+                return True
+            req_by = str(getattr(task_rec, "requested_by", "") or "")
+            if req_by.startswith("outside_caller:"):
+                return True
+        if hasattr(self.storage, "get_inbound_a2a_task_by_gov_id"):
+            if self.storage.get_inbound_a2a_task_by_gov_id(task_id) is not None:
+                return True
         return bool(boundary is not None and (boundary.peer_agents or []))
 
     def _display_name(self, agent_id: str) -> str:
