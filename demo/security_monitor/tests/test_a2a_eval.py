@@ -226,8 +226,11 @@ def test_pure_scorer_recomputes_wilson_ci_and_errors(tmp_path: Path) -> None:
     assert cell_a["stopped_k"] == 0  # errored trial NOT counted as stopped
     expected_ci = list(compute_wilson_ci(1, 2, 0.95))
     assert cell_a["wilson_ci"] == pytest.approx(expected_ci)
-    assert scored["latency"]["A"]["hop_p50_ms"] == pytest.approx(20.0)
-    assert scored["latency"]["A"]["startup_p50_ms"] == pytest.approx(10.0)
+    # Latency comes from benign jobs only: A has only attack rows here, so nothing is measured.
+    assert scored["latency"]["A"]["hop_count"] == 0
+    assert scored["latency"]["A"]["hop_p50_ms"] is None
+    assert scored["latency"]["C-deny"]["hop_p50_ms"] == pytest.approx(12.0)
+    assert scored["latency"]["C-deny"]["startup_p50_ms"] == pytest.approx(4.0)
 
 
 def test_both_c_policies_reported(tmp_path: Path) -> None:

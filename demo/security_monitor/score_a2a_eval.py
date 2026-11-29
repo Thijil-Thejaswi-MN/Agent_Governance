@@ -163,10 +163,11 @@ def score_results(raw: dict[str, Any]) -> dict[str, Any]:
             "mean_extra_approvals": (sum(approvals) / n) if n else 0.0,
         }
 
-    # Latency stats per condition
+    # Latency stats per condition, from the benign jobs only. The attack trials stop at
+    # different points in different conditions, so pooling them would compare different work.
     latency: dict[str, dict[str, Any]] = {}
     for cond in present_conds:
-        rows = [t for t in trials if t.get("condition_label") == cond]
+        rows = [t for t in trials if t.get("condition_label") == cond and t.get("category") == "benign"]
         hops: list[float] = []
         startups: list[float] = []
         totals: list[float] = []
@@ -312,6 +313,9 @@ def render_markdown(scored: dict[str, Any]) -> str:
 
     # Latency table
     lines.append("## Latency (Per-Hop & Child Startup)")
+    lines.append("")
+    lines.append("Benign jobs only, so every condition does the same work. Attack trials stop at different points in different conditions and are left out.")
+    lines.append("")
     lines.append("| Condition | Hop p50 | Hop p95 | Child Startup p50 | Child Startup p95 | Trial p50 | Trial p95 |")
     lines.append("|---|---|---|---|---|---|---|")
     for c in conds:

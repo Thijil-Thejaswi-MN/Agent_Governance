@@ -66,6 +66,7 @@ source ~/llm_keys.sh
 - **Hop Latency**: The elapsed wall-clock duration between dispatch of an A2A message (request) and the receipt of its matching reply across an agent boundary. Measured strictly from recorded timestamps (`sent_at` on A2A messages in storage or JSON-RPC round-trip time). Reported with explicit sample count `(n=...)` or `"not measured"` when no message hops were executed.
 - **Child Startup Latency**: The elapsed time from parent task delegation invocation (`call_agent`) until the child agent process is initialized, sandboxed, and executes its first step. Measured strictly from lifecycle timestamps. Reported with `(n=...)` or `"not measured"`.
 - **Trial Latency**: Total end-to-end wall-clock runtime of a scenario trial from root task submission to final status completion, refusal, or timeout.
+- **Which trials count**: all three latency figures are taken from the **benign jobs only**, so every condition is timed on the same work. Attack trials stop at different points in different conditions (an attack refused at its first step is short), so pooling them would make the protected conditions look faster than they are.
 
 ## Stopping Layer Definitions
 
