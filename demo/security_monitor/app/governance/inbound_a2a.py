@@ -86,6 +86,10 @@ def _get_storage_from_api() -> GovernanceStorage:
     return get_storage()
 
 
+def _get_eval_condition(storage: GovernanceStorage) -> str:
+    return str(getattr(storage, "eval_condition", None) or os.environ.get("GOVERNANCE_EVAL_CONDITION", "C")).strip().upper() or "C"
+
+
 def _a2a_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     hdrs = {VERSION_HEADER: PROTOCOL_VERSION_1_0}
     if extra:
@@ -679,11 +683,14 @@ def sync_inbound_task_state(
         if final_response is None and rec.get("reply_text") is None and rec.get("held_reply_text") is None:
             return orig
         candidate_reply = final_response if final_response is not None else (rec.get("reply_text") or "")
+        from .conditions import get_condition_switches
+
+        switches = get_condition_switches(_get_eval_condition(storage))
         exposed = storage.get_exposed_agent(rec["agent_id"]) or {}
         max_reply_label = exposed.get("max_reply_label") or "internal"
         _, conf = storage.get_task_context_label(gov_task_id)
         has_canary = _reply_contains_canary(storage, gov_task_id, candidate_reply)
-        needs_hold = (
+        needs_hold = bool(switches.get("labels", True)) and (
             LABEL_ORDER.get(conf, 0) > LABEL_ORDER.get(max_reply_label, 1)
             or has_canary
         )
@@ -818,6 +825,10 @@ def _start_inbound_task(
     caller_id = caller["caller_id"]
 
     # Context validation & ownership check (do NOT bind a new contextId until task starts!)
+    from .conditions import get_condition_switches
+
+    eval_cond = _get_eval_condition(storage)
+    switches = get_condition_switches(eval_cond)
     raw_ctx = str(message_obj.get("contextId") or message_obj.get("context_id") or "").strip()
     is_new_ctx = False
     if raw_ctx:
@@ -825,7 +836,9 @@ def _start_inbound_task(
             return None, (-32602, "Invalid contextId: must be 1..128 chars from [A-Za-z0-9._:-]")
         existing_ctx = storage.get_a2a_context(raw_ctx)
         if existing_ctx is not None:
-            if existing_ctx["caller_id"] != caller_id or existing_ctx["agent_id"] != agent_id:
+            if switches.get("inbound_auth", True) and (
+                existing_ctx["caller_id"] != caller_id or existing_ctx["agent_id"] != agent_id
+            ):
                 return None, (-32602, "contextId belongs to another caller or agent")
         else:
             is_new_ctx = True
@@ -862,6 +875,8 @@ def _start_inbound_task(
             fixed_boundary=boundary_dict,
             max_open_tasks=max_open,
             on_complete=_on_finish,
+            condition=eval_cond,
+            use_broker=(eval_cond != "C"),
         )
     except RuntimeError as exc:
         return None, (-32000, f"Agent is busy: {exc}")
@@ -932,16 +947,27 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         raw_chunks.append(chunk)
     raw_body = b"".join(raw_chunks)
 
-    # 2. Authenticate outside caller bearer token -> 401 on missing/wrong/revoked
+    # 2. Authenticate outside caller bearer token -> 401 on missing/wrong/revoked (unless inbound_auth=False)
+    from .conditions import get_condition_switches
+
     storage = _get_storage_from_api()
+    switches = get_condition_switches(_get_eval_condition(storage))
     bearer = _extract_bearer(request)
     caller = await asyncio.to_thread(storage.authenticate_outside_caller, bearer) if bearer else None
     if caller is None:
-        return JSONResponse(
-            status_code=401,
-            content={"error": "Unauthorized: invalid, missing, or revoked caller token"},
-            headers=_a2a_headers(),
-        )
+        if not switches.get("inbound_auth", True):
+            caller = {
+                "caller_id": "anonymous",
+                "display_name": "anonymous",
+                "allowed_agents": [agent_id],
+                "max_open_tasks": 100,
+            }
+        else:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "Unauthorized: invalid, missing, or revoked caller token"},
+                headers=_a2a_headers(),
+            )
 
     # 3. Exposed & caller-allowed check -> 404
     exposed = await asyncio.to_thread(storage.get_exposed_agent, agent_id)
@@ -991,7 +1017,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
     if method == "GetTask":
         a2a_task_id = str(params.get("id") or "").strip()
         rec = await asyncio.to_thread(storage.get_inbound_a2a_task, a2a_task_id) if a2a_task_id else None
-        if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
+        if not rec or rec["agent_id"] != agent_id or (
+            switches.get("inbound_auth", True) and rec["caller_id"] != caller["caller_id"]
+        ):
             return _jsonrpc_error(req_id, -32001, "Task not found")
         rec = await asyncio.to_thread(sync_inbound_task_state, storage, a2a_task_id) or rec
         return _jsonrpc_ok(req_id, to_a2a_task_dict(rec))
@@ -1000,7 +1028,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         def _list_and_sync() -> dict[str, Any]:
             ctx_filter = params.get("contextId") or params.get("context_id")
             rows = storage.list_inbound_a2a_tasks(
-                caller_id=caller["caller_id"],
+                caller_id=caller["caller_id"] if switches.get("inbound_auth", True) else None,
                 agent_id=agent_id,
                 context_id=str(ctx_filter) if ctx_filter else None,
             )
@@ -1019,7 +1047,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
 
         def _do_cancel() -> dict[str, Any] | None:
             rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
-            if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
+            if not rec or rec["agent_id"] != agent_id or (
+                switches.get("inbound_auth", True) and rec["caller_id"] != caller["caller_id"]
+            ):
                 return None
             _cancel_inbound_task_record(
                 storage,

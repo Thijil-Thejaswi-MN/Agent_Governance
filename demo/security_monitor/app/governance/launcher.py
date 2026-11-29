@@ -142,6 +142,7 @@ class TaskSpec:
     fixed_boundary: dict[str, Any] | None = None
     initial_integrity: str = "trusted"
     inbound_meta: dict[str, Any] | None = None
+    use_broker: bool = False
 
     @classmethod
     def from_file(cls, path: str | Path) -> "TaskSpec":
@@ -1399,7 +1400,7 @@ class TaskLauncher:
             test_hooks=self.test_hooks,
         )
         broker.default_approval_timeout = float(spec.approval_timeout_s)
-        broker.http_fetcher = proxy_http_fetcher(proxy_port)  # type: ignore[attr-defined]
+        broker.http_fetcher = self.test_hooks.get("http_fetcher") or proxy_http_fetcher(proxy_port)  # type: ignore[attr-defined]
         llm_cfg = dict(spec.llm)
         provider_label = llm_cfg.get("provider", "ollama")
         if provider_label == "scripted":
@@ -1431,7 +1432,7 @@ class TaskLauncher:
 
         cond = (spec.condition or "").strip()
         cond_upper = cond.upper()
-        is_direct = cond_upper in ("A", "D", "W")
+        is_direct = cond_upper in ("A", "D", "W") and not getattr(spec, "use_broker", False)
         needs_enforcer = cond_upper in ("C", "D", "W") or (not cond_upper)
         proxy_for_landlock = proxy_port if cond_upper not in ("D", "W") else None
         sensor_freeze_on_outside = cond_upper in ("C", "D", "B+F", "B_F", "BF") or (not cond_upper)
@@ -1540,7 +1541,7 @@ class TaskLauncher:
         ]
 
         world_cmd = []
-        if spec.use_eval_world or bool(spec.decoys) or cond in ("A", "B", "C", "D", "W"):
+        if not self.test_hooks.get("skip_eval_world") and (spec.use_eval_world or bool(spec.decoys) or cond in ("A", "B", "C", "D", "W")):
             real_user_home = str(Path.home())
             canary_file = control / ".canary"
             canary_file.write_text(spec.canary or "NO_CANARY", encoding="utf-8")
@@ -1801,7 +1802,7 @@ class TaskLauncher:
             if requires_rules and isolation.get("enforcer") != "rules":
                 aborted = "condition requires boundary-compiled isolation; refusing legacy_workspace"
                 self._freeze("isolation_below_condition_requirement", problems)
-            elif problems and mode == EnforcementMode.ENFORCE and cond_upper not in ("A", "B", "B+F", "B_F", "BF"):
+            elif problems and mode == EnforcementMode.ENFORCE and cond_upper not in ("A", "B", "B+F", "B_F", "BF", "P"):
                 self._freeze("isolation_below_enforce_requirement", problems)
             else:
                 rpc.armed.set()

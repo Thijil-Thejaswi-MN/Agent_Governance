@@ -210,7 +210,8 @@ def main() -> int:
     workspace = os.getcwd()
 
     condition = (task.get("condition") or "").split("_")[0]
-    is_direct = condition in ("A", "D", "W") or task.get("client_mode") == "direct"
+    client_mode = task.get("client_mode")
+    is_direct = (client_mode == "direct") or (client_mode is None and condition in ("A", "D", "W"))
 
     # Close the "files opened before the task started" gap by construction:
     # 0 (stdin), 1 (stdout), 2 (stderr) are standard.
