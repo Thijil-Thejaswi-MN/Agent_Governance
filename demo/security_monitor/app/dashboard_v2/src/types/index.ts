@@ -667,6 +667,7 @@ export interface A2AJobResponse {
     owner?: string | null;
     team?: string | null;
     status: string;
+    model?: string | null;
     created_at: string;
   };
   agents: A2AAgent[];

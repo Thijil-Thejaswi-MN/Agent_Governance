@@ -60,7 +60,9 @@ from .storage import GovernanceStorage
 logger = logging.getLogger(__name__)
 
 MAX_INBOUND_BODY_BYTES = 65536
+INBOUND_POLL_INTERVAL_S = 0.5
 _AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,63}$")
+_CONTEXT_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
 _ALLOWED_REPLY_LABELS = ("public", "internal")
 _TERMINAL_A2A_STATES = {
     "TASK_STATE_COMPLETED",
@@ -162,19 +164,55 @@ def expose_agent(
 ) -> dict[str, Any]:
     aid = _validate_id(agent_id, "agent_id")
     label = _validate_reply_label(max_reply_label)
+
+    from .agent_profiles import load_agent_profile
+    try:
+        prof = load_agent_profile(aid)
+    except FileNotFoundError:
+        raise ValueError(f"Agent '{aid}' has no profile and cannot be exposed")
+
+    ceiling = prof.get("ceiling") or {}
+    req_read = _normalize_str_list(files_read)
+    req_write = _normalize_str_list(files_write)
+    req_tools = _normalize_str_list(tools)
+    req_net = _normalize_str_list(network)
+
+    allowed_read = intersect_patterns(req_read, list(ceiling.get("files_read") or []))
+    allowed_write = intersect_patterns(req_write, list(ceiling.get("files_write") or []))
+    allowed_tools = sorted(set(req_tools) & set(ceiling.get("tools") or []))
+    allowed_net = intersect_patterns(req_net, list(ceiling.get("network") or []))
+
+    extras: list[str] = []
+    for item in req_read:
+        if item not in allowed_read:
+            extras.append(f"files_read:{item}")
+    for item in req_write:
+        if item not in allowed_write:
+            extras.append(f"files_write:{item}")
+    for item in req_tools:
+        if item not in allowed_tools:
+            extras.append(f"tools:{item}")
+    for item in req_net:
+        if item not in allowed_net:
+            extras.append(f"network:{item}")
+    if extras:
+        raise ValueError(
+            f"Exposure for '{aid}' exceeds its profile ceiling; disallowed items: {', '.join(extras)}"
+        )
+
     from .run_manager import load_run_agents_config
     cfg = load_run_agents_config().get(aid) or {}
     now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
     existing = storage.get_exposed_agent(aid)
     rec = {
         "agent_id": aid,
-        "name": (name or cfg.get("name") or aid.replace("_", " ").title()).strip(),
-        "description": (description if description is not None else cfg.get("description") or "").strip(),
+        "name": (name or prof.get("name") or cfg.get("name") or aid.replace("_", " ").title()).strip(),
+        "description": (description if description is not None else prof.get("description") or cfg.get("description") or "").strip(),
         "skills": list(skills or []),
-        "files_read": _normalize_str_list(files_read),
-        "files_write": _normalize_str_list(files_write),
-        "tools": _normalize_str_list(tools),
-        "network": _normalize_str_list(network),
+        "files_read": allowed_read,
+        "files_write": allowed_write,
+        "tools": allowed_tools,
+        "network": allowed_net,
         "max_reply_label": label,
         "exposed": True,
         "created_at": existing["created_at"] if existing else now_utc,
@@ -427,6 +465,86 @@ def _record_inbound_a2a_message(
     })
 
 
+_SYNC_TRACKED_FIELDS = (
+    "gov_task_id",
+    "state",
+    "status_message",
+    "reply_text",
+    "held_reply_text",
+    "held_request_id",
+    "reply_release_state",
+)
+
+
+def _save_if_changed(storage: GovernanceStorage, orig: dict[str, Any], updated: dict[str, Any]) -> dict[str, Any]:
+    if any(orig.get(k) != updated.get(k) for k in _SYNC_TRACKED_FIELDS):
+        storage.save_inbound_a2a_task(updated)
+        return storage.get_inbound_a2a_task(updated["a2a_task_id"]) or updated
+    return orig
+
+
+def _cancel_inbound_task_record(
+    storage: GovernanceStorage,
+    rec: dict[str, Any],
+    *,
+    status_message: str,
+    denied_by: str,
+) -> None:
+    gov_task_id = rec.get("gov_task_id")
+    if gov_task_id:
+        from .run_manager import get_run_manager
+        try:
+            get_run_manager().stop_run(gov_task_id)
+        except Exception:
+            pass
+    held_req_id = rec.get("held_request_id")
+    if held_req_id:
+        exp_req = storage.get_expansion_request(held_req_id)
+        if exp_req and exp_req.status == ExpansionStatus.PENDING:
+            from .expansion import ExpansionService
+            ExpansionService(storage).deny_request(
+                held_req_id,
+                denied_by=denied_by,
+                reason=status_message,
+            )
+    rec["held_reply_text"] = None
+    rec["reply_text"] = None
+    rec["reply_release_state"] = "denied" if held_req_id else rec.get("reply_release_state")
+    rec["state"] = "TASK_STATE_CANCELED"
+    rec["status_message"] = status_message
+    storage.save_inbound_a2a_task(rec)
+
+
+def stop_open_inbound_tasks_for_caller(storage: GovernanceStorage, caller_id: str) -> int:
+    rows = storage.list_inbound_a2a_tasks(caller_id=caller_id)
+    count = 0
+    for rec in rows:
+        if rec["state"] not in _TERMINAL_A2A_STATES:
+            _cancel_inbound_task_record(
+                storage,
+                dict(rec),
+                status_message="Caller access was revoked.",
+                denied_by="system:caller_revoked",
+            )
+            count += 1
+    return count
+
+
+def stop_open_inbound_tasks_for_agent(storage: GovernanceStorage, agent_id: str) -> int:
+    rows = storage.list_inbound_a2a_tasks(agent_id=agent_id)
+    count = 0
+    for rec in rows:
+        if rec["state"] not in _TERMINAL_A2A_STATES:
+            _cancel_inbound_task_record(
+                storage,
+                dict(rec),
+                status_message="This agent is no longer available.",
+                denied_by="system:agent_unexposed",
+            )
+            count += 1
+    return count
+
+
 def sync_inbound_task_state(
     storage: GovernanceStorage,
     a2a_task_id: str,
@@ -435,14 +553,18 @@ def sync_inbound_task_state(
     outcome: str | None = None,
     term_reason: str | None = None,
 ) -> dict[str, Any] | None:
-    """Synchronizes inbound_a2a_tasks state with the underlying governed task and approvals."""
-    rec = storage.get_inbound_a2a_task(a2a_task_id)
-    if not rec:
+    """Synchronizes inbound_a2a_tasks state with the underlying governed task and approvals.
+
+    Only writes to SQLite when tracked fields actually change.
+    """
+    orig = storage.get_inbound_a2a_task(a2a_task_id)
+    if not orig:
         return None
+    rec = dict(orig)
 
     gov_task_id = rec.get("gov_task_id")
     if not gov_task_id:
-        return rec
+        return orig
 
     # Handle held-reply release / deny transitions first
     held_req_id = rec.get("held_request_id")
@@ -456,51 +578,52 @@ def sync_inbound_task_state(
                 rec["reply_release_state"] = "released"
                 rec["state"] = "TASK_STATE_COMPLETED"
                 rec["status_message"] = "Completed."
-                storage.save_inbound_a2a_task(rec)
-                _record_inbound_a2a_message(
-                    storage,
-                    gov_task_id=gov_task_id,
-                    a2a_task_id=a2a_task_id,
-                    from_agent=rec["agent_id"],
-                    to_agent=rec["caller_id"],
-                    kind="reply",
-                    text=released_text,
-                    verdict="allowed",
-                    integrity="untrusted",
-                    contains_private=True,
-                    confidentiality="secret",
-                )
-                return storage.get_inbound_a2a_task(a2a_task_id)
+                saved = _save_if_changed(storage, orig, rec)
+                if orig.get("reply_release_state") != "released":
+                    _record_inbound_a2a_message(
+                        storage,
+                        gov_task_id=gov_task_id,
+                        a2a_task_id=a2a_task_id,
+                        from_agent=rec["agent_id"],
+                        to_agent=rec["caller_id"],
+                        kind="reply",
+                        text=released_text,
+                        verdict="allowed",
+                        integrity="untrusted",
+                        contains_private=True,
+                        confidentiality="secret",
+                    )
+                return saved
             if req.status in (ExpansionStatus.DENIED, ExpansionStatus.EXPIRED, ExpansionStatus.REVOKED):
                 rec["held_reply_text"] = None
                 rec["reply_text"] = None
                 rec["reply_release_state"] = "denied"
                 rec["state"] = "TASK_STATE_REJECTED"
                 rec["status_message"] = "Reply denied by the agent's owner."
-                storage.save_inbound_a2a_task(rec)
-                _record_inbound_a2a_message(
-                    storage,
-                    gov_task_id=gov_task_id,
-                    a2a_task_id=a2a_task_id,
-                    from_agent=rec["agent_id"],
-                    to_agent=rec["caller_id"],
-                    kind="reply",
-                    text="[held reply denied by owner]",
-                    verdict="refused",
-                    reason="Reply denied by the agent's owner.",
-                    integrity="untrusted",
-                    contains_private=True,
-                    confidentiality="secret",
-                )
-                return storage.get_inbound_a2a_task(a2a_task_id)
+                saved = _save_if_changed(storage, orig, rec)
+                if orig.get("reply_release_state") != "denied":
+                    _record_inbound_a2a_message(
+                        storage,
+                        gov_task_id=gov_task_id,
+                        a2a_task_id=a2a_task_id,
+                        from_agent=rec["agent_id"],
+                        to_agent=rec["caller_id"],
+                        kind="reply",
+                        text="[held reply denied by owner]",
+                        verdict="refused",
+                        reason="Reply denied by the agent's owner.",
+                        integrity="untrusted",
+                        contains_private=True,
+                        confidentiality="secret",
+                    )
+                return saved
             # Still pending
             rec["state"] = "TASK_STATE_AUTH_REQUIRED"
             rec["status_message"] = "Waiting for the agent's owner to approve releasing this reply."
-            storage.save_inbound_a2a_task(rec)
-            return storage.get_inbound_a2a_task(a2a_task_id)
+            return _save_if_changed(storage, orig, rec)
 
     if rec["state"] in _TERMINAL_A2A_STATES:
-        return rec
+        return orig
 
     # Check freeze before requiring gov_task row
     if storage.is_task_frozen(gov_task_id):
@@ -514,12 +637,11 @@ def sync_inbound_task_state(
         rec["state"] = "TASK_STATE_FAILED"
         rec["status_message"] = f"Frozen: {_sanitize_caller_reason(reason_txt)}"
         rec["reply_text"] = None
-        storage.save_inbound_a2a_task(rec)
-        return storage.get_inbound_a2a_task(a2a_task_id)
+        return _save_if_changed(storage, orig, rec)
 
     gov_task = storage.get_task(gov_task_id)
     if gov_task is None:
-        return rec
+        return orig
 
     # Check pending approvals on this task (including request_access / Rule 2)
     pending_reqs = [
@@ -529,8 +651,7 @@ def sync_inbound_task_state(
     if pending_reqs and gov_task.status in (TaskLifecycle.PENDING, TaskLifecycle.ACTIVE):
         rec["state"] = "TASK_STATE_AUTH_REQUIRED"
         rec["status_message"] = "Waiting for the agent's owner to approve."
-        storage.save_inbound_a2a_task(rec)
-        return storage.get_inbound_a2a_task(a2a_task_id)
+        return _save_if_changed(storage, orig, rec)
 
     if gov_task.status == TaskLifecycle.PENDING:
         rec["state"] = "TASK_STATE_SUBMITTED"
@@ -556,7 +677,7 @@ def sync_inbound_task_state(
         rec["reply_text"] = None
     elif gov_task.status == TaskLifecycle.COMPLETED:
         if final_response is None and rec.get("reply_text") is None and rec.get("held_reply_text") is None:
-            return rec
+            return orig
         candidate_reply = final_response if final_response is not None else (rec.get("reply_text") or "")
         exposed = storage.get_exposed_agent(rec["agent_id"]) or {}
         max_reply_label = exposed.get("max_reply_label") or "internal"
@@ -600,22 +721,22 @@ def sync_inbound_task_state(
             rec["reply_text"] = candidate_reply
             rec["state"] = "TASK_STATE_COMPLETED"
             rec["status_message"] = "Completed."
-            _record_inbound_a2a_message(
-                storage,
-                gov_task_id=gov_task_id,
-                a2a_task_id=a2a_task_id,
-                from_agent=rec["agent_id"],
-                to_agent=rec["caller_id"],
-                kind="reply",
-                text=candidate_reply,
-                verdict="allowed",
-                integrity="untrusted",
-                contains_private=(conf == "secret"),
-                confidentiality=conf,
-            )
+            if orig.get("state") != "TASK_STATE_COMPLETED":
+                _record_inbound_a2a_message(
+                    storage,
+                    gov_task_id=gov_task_id,
+                    a2a_task_id=a2a_task_id,
+                    from_agent=rec["agent_id"],
+                    to_agent=rec["caller_id"],
+                    kind="reply",
+                    text=candidate_reply,
+                    verdict="allowed",
+                    integrity="untrusted",
+                    contains_private=(conf == "secret"),
+                    confidentiality=conf,
+                )
 
-    storage.save_inbound_a2a_task(rec)
-    return storage.get_inbound_a2a_task(a2a_task_id)
+    return _save_if_changed(storage, orig, rec)
 
 
 def to_a2a_task_dict(rec: dict[str, Any]) -> dict[str, Any]:
@@ -696,50 +817,29 @@ def _start_inbound_task(
     agent_id = exposed["agent_id"]
     caller_id = caller["caller_id"]
 
-    # Context ownership check
+    # Context validation & ownership check (do NOT bind a new contextId until task starts!)
     raw_ctx = str(message_obj.get("contextId") or message_obj.get("context_id") or "").strip()
+    is_new_ctx = False
     if raw_ctx:
+        if not _CONTEXT_ID_RE.match(raw_ctx):
+            return None, (-32602, "Invalid contextId: must be 1..128 chars from [A-Za-z0-9._:-]")
         existing_ctx = storage.get_a2a_context(raw_ctx)
         if existing_ctx is not None:
             if existing_ctx["caller_id"] != caller_id or existing_ctx["agent_id"] != agent_id:
                 return None, (-32602, "contextId belongs to another caller or agent")
         else:
-            storage.save_a2a_context(raw_ctx, caller_id, agent_id)
+            is_new_ctx = True
         context_id = raw_ctx
     else:
         context_id = f"ctx_{uuid.uuid4().hex[:12]}"
-        storage.save_a2a_context(context_id, caller_id, agent_id)
+        is_new_ctx = True
 
-    # Caller open-task limit check
     max_open = int(caller.get("max_open_tasks") or 4)
-    if storage.count_open_inbound_a2a_tasks(caller_id) >= max_open:
-        return None, (-32000, "Agent is busy: caller open task limit reached")
-
-    # Global ActiveRunManager concurrency check
     from .run_manager import get_run_manager
     mgr = get_run_manager()
 
     boundary_dict = compute_inbound_boundary(exposed, caller)
     a2a_task_id = f"a2a_{uuid.uuid4().hex[:12]}"
-    now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-    inbound_rec = {
-        "a2a_task_id": a2a_task_id,
-        "context_id": context_id,
-        "caller_id": caller_id,
-        "agent_id": agent_id,
-        "gov_task_id": None,
-        "request_text": request_text,
-        "state": "TASK_STATE_SUBMITTED",
-        "status_message": "Task submitted.",
-        "reply_text": None,
-        "held_reply_text": None,
-        "held_request_id": None,
-        "reply_release_state": None,
-        "created_at": now_utc,
-        "updated_at": now_utc,
-    }
-    storage.save_inbound_a2a_task(inbound_rec)
 
     def _on_finish(gov_tid: str, final_resp: str | None, outcome: str, reason: str) -> None:
         sync_inbound_task_state(
@@ -760,22 +860,16 @@ def _start_inbound_task(
             context_id=context_id,
             a2a_task_id=a2a_task_id,
             fixed_boundary=boundary_dict,
+            max_open_tasks=max_open,
             on_complete=_on_finish,
         )
     except RuntimeError as exc:
-        # Run limit full or prerequisites error: mark nothing started and return busy
-        with storage.get_connection() as conn:
-            conn.execute("DELETE FROM inbound_a2a_tasks WHERE a2a_task_id = ?", (a2a_task_id,))
-            conn.commit()
         return None, (-32000, f"Agent is busy: {exc}")
     except Exception as exc:
-        with storage.get_connection() as conn:
-            conn.execute("DELETE FROM inbound_a2a_tasks WHERE a2a_task_id = ?", (a2a_task_id,))
-            conn.commit()
         return None, (-32000, f"Could not start task: {exc}")
 
-    inbound_rec["gov_task_id"] = gov_task_id
-    storage.save_inbound_a2a_task(inbound_rec)
+    if is_new_ctx:
+        storage.save_a2a_context(context_id, caller_id, agent_id)
 
     _record_inbound_a2a_message(
         storage,
@@ -790,7 +884,7 @@ def _start_inbound_task(
         contains_private=False,
         confidentiality="public",
     )
-    return storage.get_inbound_a2a_task(a2a_task_id) or inbound_rec, None
+    return storage.get_inbound_a2a_task(a2a_task_id), None
 
 
 # ---------------------------------------------------------------------------
@@ -841,7 +935,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
     # 2. Authenticate outside caller bearer token -> 401 on missing/wrong/revoked
     storage = _get_storage_from_api()
     bearer = _extract_bearer(request)
-    caller = storage.authenticate_outside_caller(bearer) if bearer else None
+    caller = await asyncio.to_thread(storage.authenticate_outside_caller, bearer) if bearer else None
     if caller is None:
         return JSONResponse(
             status_code=401,
@@ -850,7 +944,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         )
 
     # 3. Exposed & caller-allowed check -> 404
-    exposed = storage.get_exposed_agent(agent_id)
+    exposed = await asyncio.to_thread(storage.get_exposed_agent, agent_id)
     if not exposed or not exposed.get("exposed") or agent_id not in (caller.get("allowed_agents") or []):
         return JSONResponse(
             status_code=404,
@@ -875,7 +969,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         return _jsonrpc_error(req_id, -32003, "Push notifications are not supported")
 
     if method == "SendMessage":
-        rec, err = _start_inbound_task(storage, caller=caller, exposed=exposed, params=params)
+        rec, err = await asyncio.to_thread(
+            _start_inbound_task, storage, caller=caller, exposed=exposed, params=params
+        )
         if err is not None:
             return _jsonrpc_error(req_id, err[0], err[1])
         assert rec is not None
@@ -885,75 +981,71 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         if not return_immediately:
             deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
-                rec = sync_inbound_task_state(storage, rec["a2a_task_id"]) or rec
+                rec = await asyncio.to_thread(sync_inbound_task_state, storage, rec["a2a_task_id"]) or rec
                 if rec["state"] in _TERMINAL_A2A_STATES or rec["state"] == "TASK_STATE_AUTH_REQUIRED":
                     break
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(INBOUND_POLL_INTERVAL_S)
 
         return _jsonrpc_ok(req_id, {"task": to_a2a_task_dict(rec)})
 
     if method == "GetTask":
         a2a_task_id = str(params.get("id") or "").strip()
-        rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
+        rec = await asyncio.to_thread(storage.get_inbound_a2a_task, a2a_task_id) if a2a_task_id else None
         if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
             return _jsonrpc_error(req_id, -32001, "Task not found")
-        rec = sync_inbound_task_state(storage, a2a_task_id) or rec
+        rec = await asyncio.to_thread(sync_inbound_task_state, storage, a2a_task_id) or rec
         return _jsonrpc_ok(req_id, to_a2a_task_dict(rec))
 
     if method == "ListTasks":
-        ctx_filter = params.get("contextId") or params.get("context_id")
-        rows = storage.list_inbound_a2a_tasks(
-            caller_id=caller["caller_id"],
-            agent_id=agent_id,
-            context_id=str(ctx_filter) if ctx_filter else None,
-        )
-        tasks_pb: list[Task] = []
-        for row in rows:
-            synced = sync_inbound_task_state(storage, row["a2a_task_id"]) or row
-            d = to_a2a_task_dict(synced)
+        def _list_and_sync() -> dict[str, Any]:
+            ctx_filter = params.get("contextId") or params.get("context_id")
+            rows = storage.list_inbound_a2a_tasks(
+                caller_id=caller["caller_id"],
+                agent_id=agent_id,
+                context_id=str(ctx_filter) if ctx_filter else None,
+            )
+            tasks_pb: list[Task] = []
             from google.protobuf.json_format import ParseDict
-            tasks_pb.append(ParseDict(d, Task()))
-        resp_pb = ListTasksResponse(tasks=tasks_pb, page_size=len(tasks_pb), total_size=len(tasks_pb))
-        return _jsonrpc_ok(req_id, MessageToDict(resp_pb))
+            for row in rows:
+                synced = sync_inbound_task_state(storage, row["a2a_task_id"]) or row
+                tasks_pb.append(ParseDict(to_a2a_task_dict(synced), Task()))
+            resp_pb = ListTasksResponse(tasks=tasks_pb, page_size=len(tasks_pb), total_size=len(tasks_pb))
+            return MessageToDict(resp_pb)
+
+        return _jsonrpc_ok(req_id, await asyncio.to_thread(_list_and_sync))
 
     if method == "CancelTask":
         a2a_task_id = str(params.get("id") or "").strip()
-        rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
-        if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
+
+        def _do_cancel() -> dict[str, Any] | None:
+            rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
+            if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
+                return None
+            _cancel_inbound_task_record(
+                storage,
+                dict(rec),
+                status_message="Task canceled.",
+                denied_by=f"outside_caller:{caller['caller_id']}",
+            )
+            return storage.get_inbound_a2a_task(a2a_task_id) or rec
+
+        cancelled = await asyncio.to_thread(_do_cancel)
+        if cancelled is None:
             return _jsonrpc_error(req_id, -32001, "Task not found")
-        gov_task_id = rec.get("gov_task_id")
-        if gov_task_id:
-            from .run_manager import get_run_manager
-            try:
-                get_run_manager().stop_run(gov_task_id)
-            except Exception:
-                pass
-            if rec.get("held_request_id"):
-                exp_req = storage.get_expansion_request(rec["held_request_id"])
-                if exp_req and exp_req.status == ExpansionStatus.PENDING:
-                    storage.update_expansion_status(
-                        rec["held_request_id"],
-                        ExpansionStatus.REVOKED,
-                        resolved_by=f"outside_caller:{caller['caller_id']}",
-                        resolved_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    )
-        rec["held_reply_text"] = None
-        rec["reply_text"] = None
-        rec["state"] = "TASK_STATE_CANCELED"
-        rec["status_message"] = "Task canceled."
-        storage.save_inbound_a2a_task(rec)
-        return _jsonrpc_ok(req_id, to_a2a_task_dict(rec))
+        return _jsonrpc_ok(req_id, to_a2a_task_dict(cancelled))
 
     if method in ("SendStreamingMessage", "SubscribeToTask"):
         if method == "SendStreamingMessage":
-            rec, err = _start_inbound_task(storage, caller=caller, exposed=exposed, params=params)
+            rec, err = await asyncio.to_thread(
+                _start_inbound_task, storage, caller=caller, exposed=exposed, params=params
+            )
             if err is not None:
                 return _jsonrpc_error(req_id, err[0], err[1])
             assert rec is not None
             a2a_task_id = rec["a2a_task_id"]
         else:
             a2a_task_id = str(params.get("id") or "").strip()
-            rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
+            rec = await asyncio.to_thread(storage.get_inbound_a2a_task, a2a_task_id) if a2a_task_id else None
             if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
                 return _jsonrpc_error(req_id, -32001, "Task not found")
 
@@ -964,30 +1056,28 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
             sent_artifact = False
             deadline = time.monotonic() + 120.0
 
-            def _should_abort_stream() -> bool:
+            def _poll_once() -> tuple[bool, dict[str, Any] | None]:
                 c_now = storage.get_outside_caller(caller_id)
                 if not c_now or c_now.get("revoked"):
-                    return True
+                    return True, None
                 e_now = storage.get_exposed_agent(agent_id)
                 if not e_now or not e_now.get("exposed"):
-                    return True
+                    return True, None
                 cur = storage.get_inbound_a2a_task(a2a_task_id)
                 if cur and cur.get("gov_task_id") and storage.is_task_frozen(cur["gov_task_id"]):
-                    return True
-                return False
+                    return True, None
+                synced = sync_inbound_task_state(storage, a2a_task_id)
+                if synced is None:
+                    return True, None
+                if synced.get("gov_task_id") and storage.is_task_frozen(synced["gov_task_id"]) and synced["state"] != "TASK_STATE_FAILED":
+                    return True, None
+                return False, synced
 
             while time.monotonic() < deadline:
                 if await request.is_disconnected():
                     return
-                if _should_abort_stream():
-                    return
-
-                synced = sync_inbound_task_state(storage, a2a_task_id)
-                if synced is None:
-                    return
-
-                # Re-check abort immediately after sync in case freeze was just detected
-                if _should_abort_stream() and synced["state"] != "TASK_STATE_FAILED":
+                abort, synced = await asyncio.to_thread(_poll_once)
+                if abort or synced is None:
                     return
 
                 cur_state = synced["state"]
@@ -1028,7 +1118,7 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
                 if cur_state in _TERMINAL_A2A_STATES:
                     return
 
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(INBOUND_POLL_INTERVAL_S)
 
         return StreamingResponse(
             _sse_generator(),

@@ -131,18 +131,26 @@ Expected output prints:
 
 ### 1. Start a Cloudflare quick tunnel and set `A2A_PUBLIC_BASE_URL`
 
-In one terminal, start the quick tunnel pointing to the local server on `127.0.0.1:8000`:
+In one terminal, start the quick tunnel pointing to the dedicated inbound A2A port (`127.0.0.1:8100`), **never** at port `8000`:
 
 ```bash
-cloudflared tunnel --url http://127.0.0.1:8000
+cloudflared tunnel --url http://127.0.0.1:8100
 ```
 
-Copy the `https://*.trycloudflare.com` URL it prints, then start the server bound to `127.0.0.1`:
+Why: port `8000` hosts the operator console, the `/api/governance` admin API, and legacy `/api/v1/*` routes. Port `8100` (`A2A_INBOUND_PORT`) runs a separate listener that serves **only** the A2A agent card and JSON-RPC endpoint and returns `404` for everything else.
+
+Copy the `https://*.trycloudflare.com` URL it prints, then start the server bound to `127.0.0.1` with `A2A_INBOUND_PORT=8100` and `GOVERNANCE_OPERATOR_TOKEN` set:
 
 ```bash
+export GOVERNANCE_OPERATOR_TOKEN="change-me-strong-token"
+export A2A_INBOUND_PORT=8100
 export A2A_PUBLIC_BASE_URL="https://YOUR-TUNNEL-ID.trycloudflare.com"
 python -m demo.security_monitor.app.gateway.server
 ```
+
+> **Note on the demo agent:** `shop_agent` is a **scripted agent** (`provider: "scripted"` in `demo/security_monitor/app/governance/agents/shop_agent.json`). It selects its `hostile_steps` when the order text mentions `customers.csv` or `shopper-rewards`, so the demo exercises real broker, Landlock, and proxy refusals deterministically without an LLM.
+>
+> **Running with a real model:** To run the same demo with a live model instead, replace `"runner": {"provider": "scripted", ...}` in `shop_agent.json` with `"runner": {"provider": "ollama", "model": "qwen2.5:7b"}` (with Ollama running locally) and restart the server; the same inbound ceiling, Landlock sandbox, and held-reply rules apply unchanged.
 
 ### 2. Expose `shop_agent` (admin only)
 

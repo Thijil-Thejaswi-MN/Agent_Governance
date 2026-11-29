@@ -303,6 +303,14 @@ export const ConversationsPage: React.FC = () => {
               <span className="text-[12px] font-mono px-2 py-0.5 rounded-full bg-surface-2 border border-line text-fg-2">
                 {job.root_task_id}
               </span>
+              {job.task?.model === 'scripted' && (
+                <span
+                  data-badge="scripted-agent"
+                  className="text-[11px] font-medium px-2 py-0.5 rounded bg-surface-2 border border-line text-fg-2"
+                >
+                  scripted agent
+                </span>
+              )}
             </div>
             <p id="request-text" className="text-[14px] text-fg-2 m-0 mt-1 truncate max-w-2xl" title={job.task?.request_text}>
               {job.task?.request_text || 'No request text recorded.'}

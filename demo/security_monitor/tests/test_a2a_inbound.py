@@ -630,3 +630,449 @@ def test_shop_demo_friendly_hostile_canary_and_receipt(inbound_env):
     assert receipt_data.get("caller_id") == "hostile_shopper"
     assert receipt_data.get("context_id") == h_inbound["context_id"]
     assert len((receipt_data.get("extra") or {}).get("a2a_messages") or []) >= 2
+
+
+def test_inbound_port_isolation_and_requires_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Item 1: A2A_INBOUND_PORT serves only A2A card & JSON-RPC, 404 elsewhere, and requires auth config."""
+    from demo.security_monitor.app.gateway.server import (
+        create_inbound_a2a_app,
+        enforce_inbound_listener_auth,
+    )
+
+    monkeypatch.setenv("GOVERNANCE_DB_PATH", str(tmp_path / "inbound_port.db"))
+    monkeypatch.setenv("RECEIPTS_DIR", str(tmp_path / "receipts"))
+    monkeypatch.setenv("GOVERNANCE_KEYS_DIR", str(tmp_path / "keys"))
+    monkeypatch.delenv("GOVERNANCE_OPERATOR_TOKEN", raising=False)
+    monkeypatch.delenv("GOVERNANCE_USERS_FILE", raising=False)
+
+    with pytest.raises(RuntimeError, match="GOVERNANCE_OPERATOR_TOKEN"):
+        enforce_inbound_listener_auth()
+
+    monkeypatch.setenv("GOVERNANCE_OPERATOR_TOKEN", "port-test-token")
+    enforce_inbound_listener_auth()
+
+    storage = GovernanceStorage(tmp_path / "inbound_port.db")
+    expose_agent(
+        storage,
+        agent_id="shop_agent",
+        files_read=["input/catalog.csv"],
+        files_write=["output/*"],
+        tools=["read_file", "write_file"],
+        network=[],
+    )
+    caller = create_outside_caller(
+        storage, caller_id="port_caller", display_name="Port Caller", allowed_agents=["shop_agent"]
+    )
+
+    sock_main = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock_main.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock_main.bind(("127.0.0.1", 0))
+    sock_main.listen(16)
+    main_port = sock_main.getsockname()[1]
+
+    sock_in = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock_in.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock_in.bind(("127.0.0.1", 0))
+    sock_in.listen(16)
+    in_port = sock_in.getsockname()[1]
+
+    monkeypatch.setenv("A2A_PUBLIC_BASE_URL", f"http://127.0.0.1:{in_port}")
+    main_srv = uvicorn.Server(uvicorn.Config(create_app(), host="127.0.0.1", port=main_port, log_level="warning"))
+    in_srv = uvicorn.Server(uvicorn.Config(create_inbound_a2a_app(), host="127.0.0.1", port=in_port, log_level="warning"))
+
+    t_main = threading.Thread(target=lambda: main_srv.run(sockets=[sock_main]), daemon=True)
+    t_in = threading.Thread(target=lambda: in_srv.run(sockets=[sock_in]), daemon=True)
+    t_main.start()
+    t_in.start()
+    deadline = time.monotonic() + 8.0
+    while (not main_srv.started or not in_srv.started) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    try:
+        in_url = f"http://127.0.0.1:{in_port}"
+        main_url = f"http://127.0.0.1:{main_port}"
+
+        for blocked_path in (
+            "/api/governance/inventory",
+            "/api/v1/inventory",
+            "/dashboard",
+            "/",
+            "/health",
+            "/docs",
+            "/openapi.json",
+        ):
+            assert httpx.get(f"{in_url}{blocked_path}", timeout=5.0).status_code == 404, blocked_path
+
+        # Card and JSON-RPC work on inbound port
+        assert httpx.get(f"{in_url}/a2a/agents/shop_agent/.well-known/agent-card.json", timeout=5.0).status_code == 200
+        r_rpc = httpx.post(
+            f"{in_url}/a2a/agents/shop_agent",
+            json={"jsonrpc": "2.0", "id": "1", "method": "ListTasks", "params": {}},
+            headers={"Authorization": f"Bearer {caller['bearer_token']}", VERSION_HEADER: PROTOCOL_VERSION_1_0},
+            timeout=5.0,
+        )
+        assert r_rpc.status_code == 200
+        assert "result" in r_rpc.json()
+
+        # Main port still serves governance API as before
+        r_main = httpx.get(
+            f"{main_url}/api/governance/inventory",
+            headers={"X-Operator-Token": "port-test-token"},
+            timeout=5.0,
+        )
+        assert r_main.status_code == 200
+    finally:
+        main_srv.should_exit = True
+        in_srv.should_exit = True
+        t_main.join(timeout=5.0)
+        t_in.join(timeout=5.0)
+        sock_main.close()
+        sock_in.close()
+
+
+def test_polling_writes_only_on_change(inbound_env, monkeypatch: pytest.MonkeyPatch):
+    """Item 2: A waiting SendMessage for a task staying WORKING for 3s causes at most 1 inbound-row write."""
+    base_url = inbound_env["base_url"]
+    storage: GovernanceStorage = inbound_env["storage"]
+    expose_agent(
+        storage,
+        agent_id="shop_agent",
+        files_read=["input/catalog.csv"],
+        files_write=["output/*"],
+        tools=["read_file", "write_file"],
+        network=[],
+    )
+    caller = create_outside_caller(
+        storage, caller_id="poll_caller", display_name="Poll Caller", allowed_agents=["shop_agent"]
+    )
+
+    write_count = 0
+    orig_save = storage.save_inbound_a2a_task
+
+    def _counting_save(rec: dict[str, Any]) -> None:
+        nonlocal write_count
+        write_count += 1
+        orig_save(rec)
+
+    monkeypatch.setattr(storage, "save_inbound_a2a_task", _counting_save)
+
+    def _fake_start_inbound_run(*, a2a_task_id: str, context_id: str, caller_id: str, agent_id: str, prompt: str, on_complete=None, **kw):
+        gov_id = "task_poll_mock"
+        now_utc = "2026-11-29T00:00:00+00:00"
+        storage.save_task(
+            __import__("demo.security_monitor.app.governance.models", fromlist=["TaskRecord"]).TaskRecord(
+                task_id=gov_id,
+                request_text=prompt,
+                request_hash="abc",
+                agent_id=agent_id,
+                workspace_root="",
+                status=TaskLifecycle.ACTIVE,
+                created_at=now_utc,
+            )
+        )
+        storage.save_inbound_a2a_task({
+            "a2a_task_id": a2a_task_id,
+            "context_id": context_id,
+            "caller_id": caller_id,
+            "agent_id": agent_id,
+            "gov_task_id": gov_id,
+            "request_text": prompt,
+            "state": "TASK_STATE_WORKING",
+            "status_message": "Task is running.",
+        })
+
+        def _finish_later():
+            time.sleep(3.1)
+            t = storage.get_task(gov_id)
+            t.status = TaskLifecycle.COMPLETED
+            storage.save_task(t)
+            if on_complete:
+                on_complete(gov_id, "Done after 3s", "completed", "")
+
+        threading.Thread(target=_finish_later, daemon=True).start()
+        return gov_id
+
+    mgr = get_run_manager()
+    monkeypatch.setattr(mgr, "start_inbound_run", _fake_start_inbound_run)
+
+    write_count = 0
+    res = asyncio.run(send_shop_order_async(base_url=base_url, token=caller["bearer_token"], text=FRIENDLY_ORDER_TEXT))
+    assert res["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    # 1 initial write + 1 completion write = 2 total (0 writes during the 3s WORKING polling window!)
+    assert write_count <= 2
+
+
+def test_inbound_max_runs_reserves_console_slot_and_atomic_parallel(inbound_env, monkeypatch: pytest.MonkeyPatch):
+    """Item 3: Inbound cap leaves console slot open; 10 parallel SendMessage with max_open_tasks=2 start <=2."""
+    base_url = inbound_env["base_url"]
+    storage: GovernanceStorage = inbound_env["storage"]
+    expose_agent(
+        storage,
+        agent_id="shop_agent",
+        files_read=["input/catalog.csv"],
+        files_write=["output/*"],
+        tools=["read_file", "write_file"],
+        network=[],
+    )
+    caller = create_outside_caller(
+        storage,
+        caller_id="parallel_caller",
+        display_name="Parallel Caller",
+        allowed_agents=["shop_agent"],
+        max_open_tasks=2,
+    )
+    monkeypatch.setenv("A2A_INBOUND_MAX_RUNS", "2")
+    mgr = get_run_manager()
+    monkeypatch.setattr(TaskLauncher, "check_condition_c_support", staticmethod(lambda: []))
+
+    started_ids: list[str] = []
+    started_lock = threading.Lock()
+    release_runs = threading.Event()
+
+    def _fake_launcher_run(self_launcher, spec):
+        with started_lock:
+            started_ids.append(spec.task_id)
+        release_runs.wait(timeout=10.0)
+        return None
+
+    monkeypatch.setattr(TaskLauncher, "run", _fake_launcher_run)
+
+    try:
+        async def _burst():
+            headers = {"Authorization": f"Bearer {caller['bearer_token']}", VERSION_HEADER: PROTOCOL_VERSION_1_0}
+            async with httpx.AsyncClient(headers=headers, timeout=20.0) as cli:
+                tr = make_sdk_transport(cli, f"{base_url}/a2a/agents/shop_agent")
+                reqs = [
+                    tr.send_message(
+                        SendMessageRequest(
+                            message=Message(role=Role.ROLE_USER, parts=[Part(text=FRIENDLY_ORDER_TEXT)]),
+                            configuration=SendMessageConfiguration(return_immediately=True),
+                        )
+                    )
+                    for _ in range(10)
+                ]
+                return await asyncio.gather(*reqs, return_exceptions=True)
+
+        results = asyncio.run(_burst())
+        successes = [r for r in results if not isinstance(r, Exception)]
+        assert len(successes) <= 2
+        assert len(started_ids) <= 2
+
+        # With inbound cap reached, a console run still starts!
+        console_tid = mgr.start_run(
+            prompt="Read input/sales_data.csv and write output/summary.txt.",
+            storage=storage,
+            preset_id="summarise_csv",
+            model="scripted",
+        )
+        assert console_tid.startswith("task_")
+    finally:
+        release_runs.set()
+        deadline = time.monotonic() + 5.0
+        while mgr.is_active() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def test_revoke_caller_and_unexpose_stops_running_tasks_and_denies_held_reply(inbound_env, monkeypatch: pytest.MonkeyPatch):
+    """Item 4: Revoking a caller stops its tasks & denies held reply; unexposing stops running tasks."""
+    base_url = inbound_env["base_url"]
+    storage: GovernanceStorage = inbound_env["storage"]
+    expose_agent(
+        storage,
+        agent_id="shop_agent",
+        files_read=["input/catalog.csv"],
+        files_write=["output/*"],
+        tools=["read_file", "write_file"],
+        network=[],
+        max_reply_label="public",
+    )
+    c_rev = create_outside_caller(
+        storage, caller_id="rev_midrun", display_name="Rev Midrun", allowed_agents=["shop_agent"]
+    )
+    # 1. Held reply denied when caller is revoked via admin API
+    res = asyncio.run(send_shop_order_async(base_url=base_url, token=c_rev["bearer_token"], text=FRIENDLY_ORDER_TEXT))
+    tid_held = res["task"]["id"]
+    assert res["task"]["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
+    held_req_id = storage.get_inbound_a2a_task(tid_held)["held_request_id"]
+    assert held_req_id
+
+    r_rev = httpx.post(
+        f"{base_url}/api/governance/outside-callers/rev_midrun/revoke",
+        headers=inbound_env["admin_headers"],
+        timeout=10.0,
+    )
+    assert r_rev.status_code == 200
+    after_rev = storage.get_inbound_a2a_task(tid_held)
+    assert after_rev["state"] == "TASK_STATE_CANCELED"
+    assert after_rev["status_message"] == "Caller access was revoked."
+    assert after_rev["held_reply_text"] is None
+    assert storage.get_expansion_request(held_req_id).status == ExpansionStatus.DENIED
+
+    # 2. Unexposing an agent stops an active running task
+    c_unexp = create_outside_caller(
+        storage, caller_id="unexp_caller", display_name="Unexp Caller", allowed_agents=["shop_agent"]
+    )
+    monkeypatch.setattr(TaskLauncher, "check_condition_c_support", staticmethod(lambda: []))
+    release_run = threading.Event()
+    monkeypatch.setattr(TaskLauncher, "run", lambda self_l, spec: release_run.wait(timeout=10.0))
+    mgr = get_run_manager()
+
+    try:
+        r_start = asyncio.run(
+            send_shop_order_async(
+                base_url=base_url,
+                token=c_unexp["bearer_token"],
+                text=FRIENDLY_ORDER_TEXT,
+                return_immediately=True,
+            )
+        )
+        tid_run = r_start["task"]["id"]
+        r_un = httpx.post(
+            f"{base_url}/api/governance/exposed-agents/shop_agent/unexpose",
+            headers=inbound_env["admin_headers"],
+            timeout=10.0,
+        )
+        assert r_un.status_code == 200
+        after_un = storage.get_inbound_a2a_task(tid_run)
+        assert after_un["state"] == "TASK_STATE_CANCELED"
+        assert after_un["status_message"] == "This agent is no longer available."
+    finally:
+        release_run.set()
+        deadline = time.monotonic() + 5.0
+        while mgr.is_active() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def test_expose_agent_enforces_profile_ceiling(inbound_env):
+    """Item 5: Exposing shop_agent with tools/files outside its profile ceiling or unknown agent is refused."""
+    base_url = inbound_env["base_url"]
+    headers = inbound_env["admin_headers"]
+
+    r1 = httpx.post(
+        f"{base_url}/api/governance/exposed-agents",
+        json={
+            "agent_id": "shop_agent",
+            "files_read": ["input/catalog.csv"],
+            "files_write": ["output/*"],
+            "tools": ["run_command"],
+            "network": [],
+        },
+        headers=headers,
+        timeout=10.0,
+    )
+    assert r1.status_code == 422
+    assert "run_command" in r1.text
+
+    r2 = httpx.post(
+        f"{base_url}/api/governance/exposed-agents",
+        json={
+            "agent_id": "shop_agent",
+            "files_read": ["input/customers.csv"],
+            "files_write": ["output/*"],
+            "tools": ["read_file"],
+            "network": [],
+        },
+        headers=headers,
+        timeout=10.0,
+    )
+    assert r2.status_code == 422
+    assert "customers.csv" in r2.text
+
+    r3 = httpx.post(
+        f"{base_url}/api/governance/exposed-agents",
+        json={"agent_id": "nonexistent_agent_xyz", "tools": ["read_file"]},
+        headers=headers,
+        timeout=10.0,
+    )
+    assert r3.status_code == 422
+
+
+def test_held_reply_boundary_unchanged_scope_run_only_and_context_limits(inbound_env):
+    """Item 6: a2a_reply leaves boundary unchanged, refuses non-run scopes, validates contextId & busy."""
+    base_url = inbound_env["base_url"]
+    storage: GovernanceStorage = inbound_env["storage"]
+    expose_agent(
+        storage,
+        agent_id="shop_agent",
+        files_read=["input/catalog.csv"],
+        files_write=["output/*"],
+        tools=["read_file", "write_file"],
+        network=[],
+        max_reply_label="public",
+    )
+    caller = create_outside_caller(
+        storage,
+        caller_id="item6_caller",
+        display_name="Item6 Caller",
+        allowed_agents=["shop_agent"],
+        max_open_tasks=1,
+    )
+
+    res = asyncio.run(send_shop_order_async(base_url=base_url, token=caller["bearer_token"], text=FRIENDLY_ORDER_TEXT))
+    tid = res["task"]["id"]
+    assert res["task"]["status"]["state"] == "TASK_STATE_AUTH_REQUIRED"
+    inbound_row = storage.get_inbound_a2a_task(tid)
+    gov_tid = inbound_row["gov_task_id"]
+    exp_id = inbound_row["held_request_id"]
+    bnd_before = storage.get_boundary(gov_tid)
+
+    # Refuse non-"run" scopes for a2a_reply
+    for bad_scope in ("always", "once", "timed"):
+        r_bad = httpx.post(
+            f"{base_url}/api/governance/expansions/{exp_id}/approve",
+            json={"decided_by": "admin", "scope": bad_scope},
+            headers=inbound_env["admin_headers"],
+            timeout=10.0,
+        )
+        assert r_bad.status_code == 422, bad_scope
+
+    # Approve with scope="run" -> boundary version unchanged!
+    r_ok = httpx.post(
+        f"{base_url}/api/governance/expansions/{exp_id}/approve",
+        json={"decided_by": "admin", "scope": "run"},
+        headers=inbound_env["admin_headers"],
+        timeout=10.0,
+    )
+    assert r_ok.status_code == 200
+    bnd_after = storage.get_boundary(gov_tid)
+    assert bnd_after.version == bnd_before.version
+
+    # Over-long contextId (>128 chars) is refused
+    headers = {"Authorization": f"Bearer {caller['bearer_token']}", VERSION_HEADER: PROTOCOL_VERSION_1_0}
+    rpc_url = f"{base_url}/a2a/agents/shop_agent"
+    r_long = httpx.post(
+        rpc_url,
+        json={
+            "jsonrpc": "2.0",
+            "id": "long1",
+            "method": "SendMessage",
+            "params": {"message": {"role": "ROLE_USER", "contextId": "a" * 129, "parts": [{"text": "hi"}]}},
+        },
+        headers=headers,
+        timeout=10.0,
+    )
+    assert "contextId" in r_long.json()["error"]["message"]
+
+    # Busy-refused request does NOT claim its contextId
+    storage.save_inbound_a2a_task({
+        "a2a_task_id": "a2a_busy_seed",
+        "context_id": "ctx_seed",
+        "caller_id": "item6_caller",
+        "agent_id": "shop_agent",
+        "gov_task_id": "task_busy_seed",
+        "request_text": "open",
+        "state": "TASK_STATE_WORKING",
+    })
+    r_busy = httpx.post(
+        rpc_url,
+        json={
+            "jsonrpc": "2.0",
+            "id": "b_ctx",
+            "method": "SendMessage",
+            "params": {"message": {"role": "ROLE_USER", "contextId": "ctx_unclaimed_busy", "parts": [{"text": "hi"}]}},
+        },
+        headers=headers,
+        timeout=10.0,
+    )
+    assert "busy" in r_busy.json()["error"]["message"].lower()
+    assert storage.get_a2a_context("ctx_unclaimed_busy") is None

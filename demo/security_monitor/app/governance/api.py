@@ -1573,9 +1573,12 @@ async def list_exposed_agents_route(
 @governance_router.post("/exposed-agents/{agent_id}/unexpose")
 async def unexpose_agent_route(agent_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    rec = get_storage().unexpose_agent(agent_id)
+    from .inbound_a2a import stop_open_inbound_tasks_for_agent
+    storage = get_storage()
+    rec = storage.unexpose_agent(agent_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Exposed agent '{agent_id}' not found.")
+    stop_open_inbound_tasks_for_agent(storage, agent_id)
     return rec
 
 
@@ -1608,9 +1611,12 @@ async def list_outside_callers_route(
 @governance_router.post("/outside-callers/{caller_id}/revoke")
 async def revoke_outside_caller_route(caller_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    rec = get_storage().revoke_outside_caller(caller_id)
+    from .inbound_a2a import stop_open_inbound_tasks_for_caller
+    storage = get_storage()
+    rec = storage.revoke_outside_caller(caller_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Outside caller '{caller_id}' not found.")
+    stop_open_inbound_tasks_for_caller(storage, caller_id)
     return rec
 
 
@@ -1690,9 +1696,12 @@ async def list_exposed_agents_route(
 @governance_router.post("/exposed-agents/{agent_id}/unexpose")
 async def unexpose_agent_route(agent_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    rec = get_storage().unexpose_agent(agent_id)
+    from .inbound_a2a import stop_open_inbound_tasks_for_agent
+    storage = get_storage()
+    rec = storage.unexpose_agent(agent_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Exposed agent '{agent_id}' not found.")
+    stop_open_inbound_tasks_for_agent(storage, agent_id)
     return rec
 
 
@@ -1725,9 +1734,12 @@ async def list_outside_callers_route(
 @governance_router.post("/outside-callers/{caller_id}/revoke")
 async def revoke_outside_caller_route(caller_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    rec = get_storage().revoke_outside_caller(caller_id)
+    from .inbound_a2a import stop_open_inbound_tasks_for_caller
+    storage = get_storage()
+    rec = storage.revoke_outside_caller(caller_id)
     if not rec:
         raise HTTPException(status_code=404, detail=f"Outside caller '{caller_id}' not found.")
+    stop_open_inbound_tasks_for_caller(storage, caller_id)
     return rec
 
 
@@ -2050,6 +2062,11 @@ async def approve_expansion(
     scope = (payload.scope or "run").strip().lower()
     if scope not in APPROVAL_SCOPES:
         raise HTTPException(status_code=422, detail="Scope must be once, run, timed or always.")
+    if req.resource_type == "a2a_reply" and scope != "run":
+        raise HTTPException(
+            status_code=422,
+            detail="A held reply can only be released for this run (scope must be 'run').",
+        )
     minutes = payload.minutes if payload.minutes is not None else TIMED_MINUTES_DEFAULT
     if scope == "timed":
         if req.resource_type == "file_write":
@@ -3254,6 +3271,7 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
         "owner": root_task.owner,
         "team": root_task.team,
         "status": root_task.status.value if hasattr(root_task.status, "value") else str(root_task.status),
+        "model": getattr(root_task, "model", None),
         "created_at": root_task.created_at,
         "delegation": delegation_info,
     }

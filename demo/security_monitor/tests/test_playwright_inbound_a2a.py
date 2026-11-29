@@ -70,6 +70,7 @@ def test_shop_inbound_demo_and_held_reply_playwright(page: Page, inbound_console
     expect(strip).to_be_visible(timeout=15000)
     expect(strip).to_contain_text("outside caller (A2A)")
     expect(strip).to_contain_text("Hostile Shopper")
+    expect(page.locator('[data-badge="scripted-agent"]')).to_contain_text("scripted agent")
     expect(page.locator("#panel-conversation")).to_contain_text("Order #1 confirmed", timeout=10000)
 
     text_conv = visible_text_outside_details(page)

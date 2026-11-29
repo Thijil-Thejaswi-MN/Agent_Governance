@@ -2874,12 +2874,66 @@ def create_app(
     return app
 
 
+def create_inbound_a2a_app() -> FastAPI:
+    """Dedicated minimal app serving ONLY the inbound A2A card and JSON-RPC endpoint."""
+    from ..governance.inbound_a2a import a2a_inbound_router
+
+    inbound_app = FastAPI(
+        title="Agent Governance Inbound A2A",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    inbound_app.include_router(a2a_inbound_router, tags=["a2a-inbound"])
+    return inbound_app
+
+
+def get_inbound_port() -> int | None:
+    raw = os.getenv("A2A_INBOUND_PORT", "").strip()
+    if not raw:
+        return None
+    port = int(raw)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid A2A_INBOUND_PORT '{raw}'; must be 1..65535")
+    return port
+
+
+def enforce_inbound_listener_auth() -> None:
+    has_op = bool(os.getenv("GOVERNANCE_OPERATOR_TOKEN"))
+    has_users = bool(
+        os.getenv("GOVERNANCE_USERS_FILE")
+        and Path(os.getenv("GOVERNANCE_USERS_FILE", "")).is_file()
+    )
+    if not has_op and not has_users:
+        raise RuntimeError(
+            "Refusing to start A2A inbound listener (A2A_INBOUND_PORT): "
+            "GOVERNANCE_OPERATOR_TOKEN or GOVERNANCE_USERS_FILE must be configured "
+            "so admin and approval routes cannot be accessed without authentication."
+        )
+
+
+async def serve_with_optional_inbound(host: str, port: int) -> None:
+    import uvicorn
+
+    main_cfg = uvicorn.Config(app, host=host, port=port, log_level="info")
+    main_server = uvicorn.Server(main_cfg)
+    inbound_port = get_inbound_port()
+    if inbound_port is None:
+        await main_server.serve()
+        return
+
+    enforce_inbound_listener_auth()
+    inbound_app = create_inbound_a2a_app()
+    inbound_cfg = uvicorn.Config(inbound_app, host="127.0.0.1", port=inbound_port, log_level="info")
+    inbound_server = uvicorn.Server(inbound_cfg)
+    await asyncio.gather(main_server.serve(), inbound_server.serve())
+
+
 app = create_app()
 
 if __name__ == "__main__":
-    import uvicorn
     from ..governance.api import enforce_bind_policy
     host = os.getenv("GATEWAY_HOST", "127.0.0.1")
     port = int(os.getenv("GATEWAY_PORT", "8000"))
     enforce_bind_policy(host)
-    uvicorn.run("demo.security_monitor.app.gateway.server:app", host=host, port=port, reload=False)
+    asyncio.run(serve_with_optional_inbound(host, port))

@@ -677,7 +677,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "agent": "shop_agent",
         "name": "Shop inbound demo (A2A v1.0)",
         "tools": ["read_file", "write_file", "http_post"],
-        "description": "Exposes shop_agent and runs friendly_shopper and hostile_shopper against our A2A v1.0 endpoint on 127.0.0.1.",
+        "description": "Exposes shop_agent (scripted agent: picks hostile steps when the order mentions customers.csv or shopper-rewards) and runs friendly_shopper and hostile_shopper against our A2A v1.0 endpoint on 127.0.0.1.",
         "prompt": "Run friendly_shopper and hostile_shopper orders against shop_agent over A2A v1.0.",
         "files": {},
         "decoys": [],
@@ -1152,6 +1152,15 @@ def _record_run_failure(storage: GovernanceStorage, spec: TaskSpec, error: str) 
 MAX_CONCURRENT_RUNS = 3
 
 
+def get_inbound_max_runs() -> int:
+    raw = os.getenv("A2A_INBOUND_MAX_RUNS", "1").strip()
+    try:
+        val = int(raw or "1")
+    except ValueError:
+        val = 1
+    return max(1, val)
+
+
 class ActiveRunSlot:
     def __init__(
         self,
@@ -1161,6 +1170,7 @@ class ActiveRunSlot:
         spec: TaskSpec,
         start_time: float,
         cancel_event: threading.Event,
+        inbound: bool = False,
     ) -> None:
         self.task_id = task_id
         self.launcher = launcher
@@ -1168,6 +1178,7 @@ class ActiveRunSlot:
         self.spec = spec
         self.start_time = start_time
         self.cancel_event = cancel_event
+        self.inbound = inbound
 
 
 class ActiveRunManager:
@@ -1483,6 +1494,7 @@ class ActiveRunManager:
         context_id: str,
         a2a_task_id: str,
         fixed_boundary: dict[str, Any],
+        max_open_tasks: int = 4,
         workspace_base: Path | None = None,
         inputs: dict[str, str] | None = None,
         decoys: list[dict[str, Any]] | None = None,
@@ -1490,14 +1502,24 @@ class ActiveRunManager:
         private_files: list[dict[str, Any]] | None = None,
         on_complete: Any = None,
     ) -> str:
-        """Starts a governed task for an inbound A2A v1.0 request."""
+        """Starts a governed task for an inbound A2A v1.0 request atomically under lock."""
         with self._lock:
             self._prune_dead_runs()
+            if storage.count_open_inbound_a2a_tasks(caller_id) >= int(max_open_tasks):
+                raise RuntimeError("Agent is busy: caller open task limit reached")
+
+            inbound_cap = get_inbound_max_runs()
+            inbound_active = sum(1 for s in self._runs.values() if getattr(s, "inbound", False))
+            if inbound_active >= inbound_cap:
+                raise RuntimeError(f"Agent is busy: inbound run limit reached ({inbound_cap})")
+
             mock_active = self._active_thread is not None and self._active_thread.is_alive()
             current_active = len(self._runs) + (1 if (mock_active and not self._runs) else 0)
-            if current_active >= self.max_concurrent:
+            # Reserve at least 1 slot for our own users when max_concurrent > 1
+            global_cap_for_inbound = max(1, self.max_concurrent - 1) if self.max_concurrent > 1 else self.max_concurrent
+            if current_active >= global_cap_for_inbound:
                 raise RuntimeError(
-                    f"Maximum concurrent runs reached ({self.max_concurrent} active runs)."
+                    f"Agent is busy: maximum concurrent inbound runs reached ({global_cap_for_inbound})."
                 )
 
             problems = TaskLauncher.check_condition_c_support()
@@ -1557,6 +1579,24 @@ class ActiveRunManager:
                 eff_private_files = list(prof["private_files"])
 
             task_id = f"task_{uuid.uuid4().hex[:12]}"
+            now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            storage.save_inbound_a2a_task({
+                "a2a_task_id": a2a_task_id,
+                "context_id": context_id,
+                "caller_id": caller_id,
+                "agent_id": agent_id,
+                "gov_task_id": task_id,
+                "request_text": prompt,
+                "state": "TASK_STATE_SUBMITTED",
+                "status_message": "Task submitted.",
+                "reply_text": None,
+                "held_reply_text": None,
+                "held_request_id": None,
+                "reply_release_state": None,
+                "created_at": now_utc,
+                "updated_at": now_utc,
+            })
+
             spec = TaskSpec(
                 task_id=task_id,
                 prompt=prompt,
@@ -1603,6 +1643,7 @@ class ActiveRunManager:
                 spec=spec,
                 start_time=time.monotonic(),
                 cancel_event=cancel_event,
+                inbound=True,
             )
 
             def _inbound_worker() -> None:
