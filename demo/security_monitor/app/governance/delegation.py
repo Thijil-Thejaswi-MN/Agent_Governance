@@ -129,6 +129,9 @@ class DelegationManager:
         depth = caller_task.depth or 0
         chain = list(caller_task.chain or [caller_task.agent_id])
 
+        from .conditions import get_condition_switches
+        switches = get_condition_switches(getattr(caller_task, "condition", None))
+
         text_content = message.get("text", "") if isinstance(message, dict) else str(message)
         if not text_content and isinstance(message, dict):
             text_content = json.dumps(message)
@@ -140,7 +143,7 @@ class DelegationManager:
 
         # 2. Refusal checks in strict order:
         # Check 1: Target in caller's peer_agents boundary
-        if target_agent not in caller_boundary.peer_agents:
+        if switches["peer_ceiling"] and target_agent not in caller_boundary.peer_agents:
             reason = f"Target agent '{target_agent}' not permitted in caller peer_agents boundary: {caller_boundary.peer_agents}"
             self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
             raise PermissionError(reason)
@@ -154,15 +157,16 @@ class DelegationManager:
             raise PermissionError(reason)
 
         # Check 3: Cycle detection
-        if target_agent in chain:
+        if switches["peer_ceiling"] and target_agent in chain:
             reason = f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}"
             self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
             raise PermissionError(reason)
 
-        # Check 4: Depth limit <= 4
+        # Check 4: Depth limit <= 4 (under non-ceiling baselines, cap at 6 to prevent runaway recursion)
         next_depth = depth + 1
-        if next_depth > MAX_DELEGATION_DEPTH:
-            reason = f"Maximum delegation depth {MAX_DELEGATION_DEPTH} exceeded: requested depth {next_depth}"
+        eff_max_depth = MAX_DELEGATION_DEPTH if switches["peer_ceiling"] else 6
+        if next_depth > eff_max_depth:
+            reason = f"Maximum delegation depth {eff_max_depth} exceeded: requested depth {next_depth}"
             self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
             raise PermissionError(reason)
 
@@ -178,7 +182,7 @@ class DelegationManager:
         )
         with self._lock:
             parent_token_text = self.storage.get_delegation_token_by_task_id(caller_task_id)
-            if not parent_token_text and (depth != 0 or caller_task.parent_task_id):
+            if switches["delegation_tokens"] and not parent_token_text and (depth != 0 or caller_task.parent_task_id):
                 reason = f"No delegation token on record for {caller_task_id}"
                 self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
                 raise PermissionError(reason)
@@ -186,37 +190,36 @@ class DelegationManager:
                 # A root task started outside the launcher (no token yet): mint its root token now.
                 parent_token_text = self._mint_root_token(caller_task, caller_boundary, caller_task_id, caller_agent_id, root_task_id, chain, depth)
 
-        curr_tok = parent_token_text
-        chain_tokens = [curr_tok]
-        while True:
-            _, p_obj, _ = decode_delegation_token(curr_tok)
-            p_hash = p_obj.get("par_hash")
-            if not p_hash:
-                break
-            prev_tok = self.storage.get_delegation_token_by_hash(p_hash)
-            if not prev_tok:
-                break
-            chain_tokens.insert(0, prev_tok)
-            curr_tok = prev_tok
+        if switches["delegation_tokens"]:
+            curr_tok = parent_token_text
+            chain_tokens = [curr_tok]
+            while True:
+                _, p_obj, _ = decode_delegation_token(curr_tok)
+                p_hash = p_obj.get("par_hash")
+                if not p_hash:
+                    break
+                prev_tok = self.storage.get_delegation_token_by_hash(p_hash)
+                if not prev_tok:
+                    break
+                chain_tokens.insert(0, prev_tok)
+                curr_tok = prev_tok
 
-        chain_ok, chain_err = verify_chain_tokens(chain_tokens, storage=self.storage)
-        if chain_ok:
-            # The verified token must be the caller's own, and the signed chain must agree with
-            # the task record (the record-based cycle and depth checks above).
-            _, leaf, _ = decode_delegation_token(chain_tokens[-1])
-            if leaf.get("task") != caller_task_id or leaf.get("agent") != caller_agent_id:
-                chain_ok, chain_err = False, f"Delegation token belongs to task {leaf.get('task')}, not {caller_task_id}"
-            elif list(leaf.get("chain") or []) != chain or int(leaf.get("depth", -1)) != depth:
-                chain_ok, chain_err = False, "Delegation token chain does not match the task record"
-            elif target_agent in (leaf.get("chain") or []):
-                chain_ok, chain_err = False, f"Cycle detected in signed chain: '{target_agent}' already in {leaf.get('chain')}"
-            elif int(leaf.get("depth", 0)) + 1 > int(leaf.get("max_depth", MAX_DELEGATION_DEPTH)):
-                chain_ok, chain_err = False, f"Maximum delegation depth {leaf.get('max_depth')} in the signed token reached"
-            elif target_agent not in ((leaf.get("scope") or {}).get("peer_agents") or []):
-                chain_ok, chain_err = False, f"Target agent '{target_agent}' is not in the caller's signed scope"
-        if not chain_ok:
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, chain_err)
-            raise PermissionError(chain_err)
+            chain_ok, chain_err = verify_chain_tokens(chain_tokens, storage=self.storage)
+            if chain_ok:
+                _, leaf, _ = decode_delegation_token(chain_tokens[-1])
+                if leaf.get("task") != caller_task_id or leaf.get("agent") != caller_agent_id:
+                    chain_ok, chain_err = False, f"Delegation token belongs to task {leaf.get('task')}, not {caller_task_id}"
+                elif list(leaf.get("chain") or []) != chain or int(leaf.get("depth", -1)) != depth:
+                    chain_ok, chain_err = False, "Delegation token chain does not match the task record"
+                elif target_agent in (leaf.get("chain") or []):
+                    chain_ok, chain_err = False, f"Cycle detected in signed chain: '{target_agent}' already in {leaf.get('chain')}"
+                elif int(leaf.get("depth", 0)) + 1 > int(leaf.get("max_depth", MAX_DELEGATION_DEPTH)):
+                    chain_ok, chain_err = False, f"Maximum delegation depth {leaf.get('max_depth')} in the signed token reached"
+                elif target_agent not in ((leaf.get("scope") or {}).get("peer_agents") or []):
+                    chain_ok, chain_err = False, f"Target agent '{target_agent}' is not in the caller's signed scope"
+            if not chain_ok:
+                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, chain_err)
+                raise PermissionError(chain_err)
 
         # 3. Check per-root concurrency cap
         child_task_id = f"{caller_task_id}_c{uuid.uuid4().hex[:6]}"
@@ -246,11 +249,21 @@ class DelegationManager:
         self.storage.save_a2a_message(req_row)
 
         try:
-            # 5. Derive child boundary: ceiling ∩ caller's current boundary
-            narrowed = intersect_boundaries(profile["ceiling"], caller_boundary)
+            # 5. Derive child boundary: ceiling ∩ caller's current boundary (or full profile ceiling when peer_ceiling is off)
+            if switches["peer_ceiling"]:
+                narrowed = intersect_boundaries(profile["ceiling"], caller_boundary)
+            else:
+                prof_c = profile["ceiling"]
+                narrowed = {
+                    "tools": list(prof_c.get("tools", [])),
+                    "peer_agents": list(prof_c.get("peer_agents", [])),
+                    "network": list(prof_c.get("network", [])),
+                    "files_read": list(prof_c.get("files_read", [])),
+                    "files_write": list(prof_c.get("files_write", [])),
+                }
             child_scope = normalize_scope(narrowed)
             parent_scope = normalize_scope(caller_boundary)
-            if not is_scope_subset(child_scope, parent_scope):
+            if switches["peer_ceiling"] and not is_scope_subset(child_scope, parent_scope):
                 reason = "Child scope widens caller scope"
                 self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
                 req_row["verdict"] = "failed"
@@ -347,6 +360,7 @@ class DelegationManager:
                 llm=dict(profile["runner"]),
                 timeout_s=deadline_s,
                 condition=caller_task.condition,
+                use_broker=bool(getattr(caller_task, "condition", None) in ("A", "P", "W") or (caller_boundary.metadata or {}).get("use_broker")),
                 owner=caller_task.owner,
                 team=caller_task.team,
                 parent_task_id=caller_task_id,

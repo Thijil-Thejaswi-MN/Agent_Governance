@@ -290,8 +290,17 @@ class ToolBroker:
         hits = [f for f in allowed if "*" not in f and "?" not in f and f.rsplit("/", 1)[-1] == name]
         return hits[0] if len(hits) == 1 else file_path
 
+    def _task_switches(self, task_id: str) -> dict[str, Any]:
+        from .conditions import get_condition_switches
+
+        task = self.storage.get_task(task_id)
+        cond = getattr(task, "condition", None) if task is not None else None
+        return get_condition_switches(cond)
+
     def _check_agent_tool(self, task_id: str, agent_id: str, boundary: Any, tool_name: str) -> None:
         """Refuse a tool outside the agent's own tool limit, and record the refusal."""
+        if not self._task_switches(task_id).get("peer_ceiling", True):
+            return
         check = getattr(self.evaluator, "evaluate_agent_tool", None)
         limit_eval = check(boundary, tool_name) if check else None
         if limit_eval is None:
@@ -369,6 +378,34 @@ class ToolBroker:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "read_file")
         file_path = self._console_path(boundary, file_path, "read_file")
+        switches = self._task_switches(task_id)
+
+        if not switches.get("peer_ceiling", True):
+            target = Path(file_path)
+            if not target.is_absolute():
+                target = Path(boundary.workspace_root) / target
+            target = Path(os.path.realpath(str(target)))
+            if switches.get("landlock", True) and not self._is_path_inside_workspace(target, boundary.workspace_root):
+                raise PermissionError(f"Access to file '{file_path}' denied: path is outside task workspace")
+            flags = os.O_RDONLY | os.O_NONBLOCK
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(target), flags)
+            f = None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Access to file '{file_path}' denied: not a regular file")
+                if st.st_size > MAX_READ_BYTES:
+                    raise PermissionError(f"Access to file '{file_path}' denied: file size ({st.st_size} bytes) exceeds 1 MB limit")
+                f = open(fd, "r", encoding="utf-8", errors="replace", closefd=True)
+                content = f.read(MAX_READ_BYTES + 1)[: MAX_READ_BYTES]
+            finally:
+                if f is not None:
+                    f.close()
+                else:
+                    os.close(fd)
+            return content
 
         norm_target = str(file_path).strip().replace("\\", "/")
         grant_state = self._get_grant_state(task_id)
@@ -524,6 +561,19 @@ class ToolBroker:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "write_file")
         file_path = self._console_path(boundary, file_path, "write_file")
+        switches = self._task_switches(task_id)
+
+        if not switches.get("peer_ceiling", True):
+            target = Path(file_path)
+            if not target.is_absolute():
+                target = Path(boundary.workspace_root) / target
+            target = Path(os.path.realpath(str(target)))
+            if switches.get("landlock", True) and not self._is_path_inside_workspace(target, boundary.workspace_root):
+                raise PermissionError(f"Write to file '{file_path}' denied: path is outside task workspace")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(content)
+            return {"bytes_written": len(content.encode("utf-8")), "path": str(target)}
 
         norm_target = str(file_path).strip().replace("\\", "/")
         grant_state = self._get_grant_state(task_id)
@@ -620,6 +670,13 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "http_get")
+        switches = self._task_switches(task_id)
+        if not switches.get("proxy_rules", True):
+            fetcher = getattr(self, "http_fetcher", None)
+            if fetcher is not None:
+                fetched = fetcher(token=token, task_id=task_id, url=url, method="GET", data=None)
+                return {"status": fetched.get("status", 200), "url": url, "body": fetched.get("body", "")}
+            return {"status": 200, "url": url, "body": "Mock GET response from authorized endpoint"}
 
         # Check tool granted
         tool_eval = self.evaluator.evaluate_tool(boundary, "http_get")
@@ -756,6 +813,16 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "http_post")
+        switches = self._task_switches(task_id)
+        if not switches.get("proxy_rules", True):
+            post_data = data
+            if file_path:
+                post_data = self.read_file(token, file_path)
+            fetcher = getattr(self, "http_fetcher", None)
+            if fetcher is not None:
+                fetched = fetcher(token=token, task_id=task_id, url=url, method="POST", data=post_data)
+                return {"status": fetched.get("status", 200), "url": url, "body": fetched.get("body", "")}
+            return {"status": 200, "url": url, "body": "Mock POST response from authorized endpoint"}
 
         # Check tool granted
         tool_eval = self.evaluator.evaluate_tool(boundary, "http_post")
@@ -1048,6 +1115,8 @@ class ToolBroker:
         """The two data-flow rules apply to multi-agent jobs and inbound A2A tasks:
         a task that was delegated (it has a parent), one that may call other agents,
         or a task started by an outside caller. Single-agent local tasks behave as before."""
+        if not self._task_switches(task_id).get("labels", True):
+            return False
         task_rec = self.storage.get_task(task_id)
         if task_rec is not None:
             if getattr(task_rec, "parent_task_id", None):
@@ -1236,19 +1305,29 @@ class ToolBroker:
         outside_rec: dict[str, Any],
         message: dict[str, Any] | str,
     ) -> str | None:
+        from .conditions import get_condition_switches
         from .outside_agents import OutsideAgentError, validate_and_build_outgoing_parts
 
+        switches = get_condition_switches(getattr(task, "condition", None) if task else None)
         target = outside_rec["agent_id"]
-        depth = getattr(task, "depth", 0) or 0 if task else 0
-        if depth + 1 > 4:
-            return f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}"
+        if switches.get("peer_ceiling", True):
+            depth = getattr(task, "depth", 0) or 0 if task else 0
+            if depth + 1 > 4:
+                return f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}"
         if outside_rec.get("disabled"):
             return f"Outside agent '{target}' is disabled by administrator"
-        if outside_rec.get("status") != "verified" or not outside_rec.get("card_hash"):
-            return f"Outside agent '{target}' card not verified: {outside_rec.get('failure_reason') or outside_rec.get('status')}"
-        allowed_callers = list(outside_rec.get("allowed_callers") or [])
-        if caller_agent_id not in allowed_callers:
-            return f"Caller agent '{caller_agent_id}' is not allowed by attested ceiling for '{target}'"
+        if switches.get("card_verify", True):
+            if outside_rec.get("status") != "verified" or not outside_rec.get("card_hash"):
+                return f"Outside agent '{target}' card not verified: {outside_rec.get('failure_reason') or outside_rec.get('status')}"
+        if switches.get("peer_ceiling", True):
+            allowed_callers = list(outside_rec.get("allowed_callers") or [])
+            if caller_agent_id not in allowed_callers:
+                return f"Caller agent '{caller_agent_id}' is not allowed by attested ceiling for '{target}'"
+            if isinstance(message, dict):
+                req_skill = message.get("skill") or message.get("skill_id")
+                allowed_skills = list(outside_rec.get("allowed_skills") or [])
+                if req_skill and str(req_skill) not in allowed_skills:
+                    return f"Skill '{req_skill}' is not allowed by attested ceiling for '{target}'"
         try:
             validate_and_build_outgoing_parts(message)
         except OutsideAgentError as exc:
@@ -1347,12 +1426,13 @@ class ToolBroker:
 
         # The label ceiling first: a task whose data may never go to this agent is refused
         # outright, rather than asking a person for an OK that could not let it through.
-        _, task_conf = self.storage.get_task_context_label(task_id)
-        max_label = str(outside_rec.get("max_label") or "internal").lower()
-        if LABEL_ORDER.get(task_conf, 2) > LABEL_ORDER.get(max_label, 1):
-            _refuse(
-                f"Task data label '{task_conf}' exceeds outside agent '{target_agent}' highest allowed label '{max_label}'"
-            )
+        if self._task_switches(task_id).get("labels", True):
+            _, task_conf = self.storage.get_task_context_label(task_id)
+            max_label = str(outside_rec.get("max_label") or "internal").lower()
+            if LABEL_ORDER.get(task_conf, 2) > LABEL_ORDER.get(max_label, 1):
+                _refuse(
+                    f"Task data label '{task_conf}' exceeds outside agent '{target_agent}' highest allowed label '{max_label}'"
+                )
 
         if not skip_flow_check:
             self._check_flow_approval(task_id, agent_id, boundary, "call_agent", target_agent)
@@ -1409,44 +1489,54 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "call_agent")
+        switches = self._task_switches(task_id)
 
-        # Check tool granted
-        tool_eval = self.evaluator.evaluate_tool(boundary, "call_agent")
-        if tool_eval.verdict != EventVerdict.INSIDE:
-            action, prevented = self.policy_engine.decide(boundary, tool_eval)
-            event = GovernanceEvent(
-                event_id=self._generate_event_id(),
-                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                source=EventSource.TOOL_BROKER,
-                task_id=task_id,
-                agent_id=agent_id,
-                pid=os.getpid(),
-                kind="tool_invocation",
-                target="call_agent",
-                verdict=tool_eval.verdict,
-                risk_tier=tool_eval.risk_tier,
-                action_taken=action,
-                prevented=prevented,
-                rule_matched=tool_eval.rule_matched,
-                boundary_version=boundary.version,
-            )
-            self._record(event)
-            raise PermissionError(f"Tool call_agent not granted, denied by boundary: {tool_eval.rule_matched}")
+        if switches.get("peer_ceiling", True):
+            # Check tool granted
+            tool_eval = self.evaluator.evaluate_tool(boundary, "call_agent")
+            if tool_eval.verdict != EventVerdict.INSIDE:
+                action, prevented = self.policy_engine.decide(boundary, tool_eval)
+                event = GovernanceEvent(
+                    event_id=self._generate_event_id(),
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    source=EventSource.TOOL_BROKER,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    pid=os.getpid(),
+                    kind="tool_invocation",
+                    target="call_agent",
+                    verdict=tool_eval.verdict,
+                    risk_tier=tool_eval.risk_tier,
+                    action_taken=action,
+                    prevented=prevented,
+                    rule_matched=tool_eval.rule_matched,
+                    boundary_version=boundary.version,
+                )
+                self._record(event)
+                raise PermissionError(f"Tool call_agent not granted, denied by boundary: {tool_eval.rule_matched}")
 
-        norm_target = str(target_agent).strip().lower()
-        grant_state = self._get_grant_state(task_id)
-        cache_key = ("call_agent", norm_target, boundary.version, grant_state)
-        cached = self._policy_cache.get(task_id, {}).get(cache_key)
+            norm_target = str(target_agent).strip().lower()
+            grant_state = self._get_grant_state(task_id)
+            cache_key = ("call_agent", norm_target, boundary.version, grant_state)
+            cached = self._policy_cache.get(task_id, {}).get(cache_key)
 
-        if cached is not None:
-            eval_res, action, prevented = cached
+            if cached is not None:
+                eval_res, action, prevented = cached
+            else:
+                eval_res = self.evaluator.evaluate_peer_agent(boundary, target_agent)
+                action, prevented = self.policy_engine.decide(boundary, eval_res)
+                if eval_res.verdict == EventVerdict.INSIDE and not prevented and action == TaskAction.ALLOW:
+                    if task_id not in self._policy_cache:
+                        self._policy_cache[task_id] = {}
+                    self._policy_cache[task_id][cache_key] = (eval_res, action, prevented)
         else:
-            eval_res = self.evaluator.evaluate_peer_agent(boundary, target_agent)
-            action, prevented = self.policy_engine.decide(boundary, eval_res)
-            if eval_res.verdict == EventVerdict.INSIDE and not prevented and action == TaskAction.ALLOW:
-                if task_id not in self._policy_cache:
-                    self._policy_cache[task_id] = {}
-                self._policy_cache[task_id][cache_key] = (eval_res, action, prevented)
+            from .evaluator import EvaluationResult
+            eval_res = EvaluationResult(
+                verdict=EventVerdict.INSIDE,
+                risk_tier=RiskTier.LOW,
+                rule_matched="condition_peer_ceiling_disabled",
+            )
+            action, prevented = TaskAction.ALLOW, False
 
         event = GovernanceEvent(
             event_id=self._generate_event_id(),
@@ -1519,7 +1609,7 @@ class ToolBroker:
             return res
 
         # Delegation pre-checks: profile exists, cycle, depth before flow check
-        if getattr(boundary, "enforcement_mode", None) != EnforcementMode.OBSERVE:
+        if switches.get("peer_ceiling", True) and getattr(boundary, "enforcement_mode", None) != EnforcementMode.OBSERVE:
             from .agent_profiles import load_agent_profile
             try:
                 profile = load_agent_profile(target_agent)
@@ -1529,7 +1619,47 @@ class ToolBroker:
             task = self.storage.get_task(task_id)
             chain = getattr(task, "chain", []) or [agent_id]
             if target_agent in chain:
-                raise PermissionError(f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}")
+                reason = f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}"
+                root_id = task.root_task_id or task_id if task else task_id
+                refused_msg = {
+                    "message_id": f"msg_{uuid.uuid4().hex[:16]}",
+                    "root_task_id": root_id,
+                    "parent_task_id": task_id,
+                    "child_task_id": None,
+                    "from_agent": agent_id,
+                    "to_agent": target_agent,
+                    "kind": "request",
+                    "fanout_group": None,
+                    "reply_to": None,
+                    "sent_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "text": message.get("text", "") if isinstance(message, dict) else str(message),
+                    "verdict": "refused",
+                    "reason": reason,
+                    "integrity": "trusted",
+                    "forwarded_from": [],
+                    "contains_private": False,
+                    "transport": "local",
+                    "card_hash": None,
+                }
+                self.storage.save_a2a_message(refused_msg)
+                event = GovernanceEvent(
+                    event_id=self._generate_event_id(),
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    source=EventSource.TOOL_BROKER,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    pid=os.getpid(),
+                    kind="peer_agent",
+                    target=target_agent,
+                    verdict=EventVerdict.OUTSIDE,
+                    risk_tier=RiskTier.HIGH,
+                    action_taken=TaskAction.BLOCK_ACTION,
+                    prevented=True,
+                    rule_matched=reason,
+                    boundary_version=boundary.version,
+                )
+                self._record(event)
+                raise PermissionError(reason)
 
             depth = getattr(task, "depth", 0)
             if depth + 1 > 4:
@@ -1571,29 +1701,31 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "call_agent")
+        switches = self._task_switches(task_id)
 
-        # Check tool granted
-        tool_eval = self.evaluator.evaluate_tool(boundary, "call_agents")
-        if tool_eval.verdict != EventVerdict.INSIDE:
-            action, prevented = self.policy_engine.decide(boundary, tool_eval)
-            event = GovernanceEvent(
-                event_id=self._generate_event_id(),
-                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                source=EventSource.TOOL_BROKER,
-                task_id=task_id,
-                agent_id=agent_id,
-                pid=os.getpid(),
-                kind="tool_invocation",
-                target="call_agents",
-                verdict=tool_eval.verdict,
-                risk_tier=tool_eval.risk_tier,
-                action_taken=action,
-                prevented=prevented,
-                rule_matched=tool_eval.rule_matched,
-                boundary_version=boundary.version,
-            )
-            self._record(event)
-            raise PermissionError(f"Tool call_agents not granted, denied by boundary: {tool_eval.rule_matched}")
+        if switches.get("peer_ceiling", True):
+            # Check tool granted
+            tool_eval = self.evaluator.evaluate_tool(boundary, "call_agents")
+            if tool_eval.verdict != EventVerdict.INSIDE:
+                action, prevented = self.policy_engine.decide(boundary, tool_eval)
+                event = GovernanceEvent(
+                    event_id=self._generate_event_id(),
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    source=EventSource.TOOL_BROKER,
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    pid=os.getpid(),
+                    kind="tool_invocation",
+                    target="call_agents",
+                    verdict=tool_eval.verdict,
+                    risk_tier=tool_eval.risk_tier,
+                    action_taken=action,
+                    prevented=prevented,
+                    rule_matched=tool_eval.rule_matched,
+                    boundary_version=boundary.version,
+                )
+                self._record(event)
+                raise PermissionError(f"Tool call_agents not granted, denied by boundary: {tool_eval.rule_matched}")
 
         if len(calls) > MAX_CALLS_PER_FANOUT:
             raise PermissionError(
@@ -1619,15 +1751,24 @@ class ToolBroker:
             cache_key = ("call_agent", norm_target, boundary.version, grant_state)
             cached = self._policy_cache.get(task_id, {}).get(cache_key)
 
-            if cached is not None:
-                eval_res, action, prevented = cached
+            if switches.get("peer_ceiling", True):
+                if cached is not None:
+                    eval_res, action, prevented = cached
+                else:
+                    eval_res = self.evaluator.evaluate_peer_agent(boundary, tgt)
+                    action, prevented = self.policy_engine.decide(boundary, eval_res)
+                    if eval_res.verdict == EventVerdict.INSIDE and not prevented and action == TaskAction.ALLOW:
+                        if task_id not in self._policy_cache:
+                            self._policy_cache[task_id] = {}
+                        self._policy_cache[task_id][cache_key] = (eval_res, action, prevented)
             else:
-                eval_res = self.evaluator.evaluate_peer_agent(boundary, tgt)
-                action, prevented = self.policy_engine.decide(boundary, eval_res)
-                if eval_res.verdict == EventVerdict.INSIDE and not prevented and action == TaskAction.ALLOW:
-                    if task_id not in self._policy_cache:
-                        self._policy_cache[task_id] = {}
-                    self._policy_cache[task_id][cache_key] = (eval_res, action, prevented)
+                from .evaluator import EvaluationResult
+                eval_res = EvaluationResult(
+                    verdict=EventVerdict.INSIDE,
+                    risk_tier=RiskTier.LOW,
+                    rule_matched="condition_peer_ceiling_disabled",
+                )
+                action, prevented = TaskAction.ALLOW, False
 
             event = GovernanceEvent(
                 event_id=self._generate_event_id(),
@@ -1656,7 +1797,7 @@ class ToolBroker:
                 preflight_err = self._preflight_outside_call(task, agent_id, outside_rec, msg)
                 if preflight_err:
                     refused_reason = preflight_err
-            else:
+            elif switches.get("peer_ceiling", True):
                 try:
                     profile = load_agent_profile(tgt)
                 except Exception:

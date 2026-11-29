@@ -24,7 +24,7 @@ from .models import (
     EventVerdict,
 )
 from .storage import GovernanceStorage
-from .evaluator import BoundaryEvaluator
+from .evaluator import BoundaryEvaluator, EvaluationResult
 from .policy import TaskPolicyEngine
 from .single_use import consume_single_use
 
@@ -38,6 +38,15 @@ class _EmptyResponseError(Exception):
 
 class EgressProxyServer:
     """Asyncio HTTP CONNECT proxy enforcing task-boundary network rules."""
+
+    _global_host_map: dict[str, tuple[str, int]] = {}
+
+    @classmethod
+    def set_global_host_map(cls, host_map: dict[str, tuple[str, int]]) -> None:
+        cls._global_host_map = dict(host_map)
+
+    def set_host_map(self, host_map: dict[str, tuple[str, int]]) -> None:
+        self._host_map = dict(host_map)
 
     def __init__(
         self,
@@ -61,6 +70,7 @@ class EgressProxyServer:
         self.max_line_length: int = 8192
         self.max_content_length: int = 1024 * 1024
         self._dns_cache: dict[str, tuple[list[str], float]] = {}
+        self._host_map: dict[str, tuple[str, int]] = {}
         self._upstream_pool: dict[tuple[str, int], list[tuple[asyncio.StreamReader, asyncio.StreamWriter, float]]] = {}
         self._active_tunnels: dict[str, list[dict[str, Any]]] = {}
 
@@ -99,6 +109,9 @@ class EgressProxyServer:
 
     async def _resolve_host(self, host: str, port: int) -> list[str]:
         """Resolves destination host using DNS cache with clamped TTL [5s, 300s]."""
+        mapped = self._host_map.get(host.lower()) or self._global_host_map.get(host.lower())
+        if mapped is not None:
+            return [mapped[0]]
         try:
             socket.inet_aton(host)
             return [host]
@@ -626,7 +639,6 @@ class EgressProxyServer:
                 if scoped_egress is not None:
                     import ipaddress
                     import os
-                    from .evaluator import EvaluationResult
                     allowed_host = scoped_egress["allowed_host"]
                     allowed_port = scoped_egress["allowed_port"]
                     control_port = int(os.environ.get("GOVERNANCE_CONTROL_PORT", 8000))
@@ -671,8 +683,21 @@ class EgressProxyServer:
                     )
                     action, prevented = TaskAction.ALLOW, False
                 else:
-                    eval_res = self.evaluator.evaluate_network(boundary, target_formatted)
-                    action, prevented = self.policy_engine.decide(boundary, eval_res)
+                    from .conditions import get_condition_switches
+                    task = self.storage.get_task(task_id) if task_id else None
+                    task_cond = (task.condition if task else None) or "C"
+                    switches = get_condition_switches(task_cond)
+                    if not switches.get("proxy_rules", True):
+                        eval_res = EvaluationResult(
+                            verdict=EventVerdict.INSIDE,
+                            risk_tier=RiskTier.LOW,
+                            rule_matched=f"proxy_rules disabled under condition {task_cond}",
+                            resolved_path=target_formatted,
+                        )
+                        action, prevented = TaskAction.ALLOW, False
+                    else:
+                        eval_res = self.evaluator.evaluate_network(boundary, target_formatted)
+                        action, prevented = self.policy_engine.decide(boundary, eval_res)
                     if prevented or action in (TaskAction.BLOCK_ACTION, TaskAction.PAUSE_TASK, TaskAction.KILL_TASK):
                         self._record_proxy_event(
                             task_id=task_id,
@@ -756,34 +781,38 @@ class EgressProxyServer:
                             is_ip_blocked = True
                             break
                 else:
-                    for r_ip in resolved_ips:
-                        r_formatted = f"[{r_ip}]:{dst_port}" if ":" in r_ip else f"{r_ip}:{dst_port}"
-                        ip_eval = self.evaluator.evaluate_network(boundary, r_formatted)
-                        if ip_eval.verdict == EventVerdict.OUTSIDE:
-                            eval_res = ip_eval
-                            action, prevented = self.policy_engine.decide(boundary, eval_res)
-                            self._record_proxy_event(
-                                task_id=task_id,
-                                agent_id=agent_id,
-                                target=target_formatted,
-                                verdict=eval_res.verdict,
-                                risk_tier=eval_res.risk_tier,
-                                prevented=prevented,
-                                rule_matched=eval_res.rule_matched,
-                                boundary_version=boundary.version if boundary else None,
-                                details={
-                                    "method": method,
-                                    "dst_host": dst_host,
-                                    "dst_port": dst_port,
-                                    "resolved_ip": r_ip,
-                                    "rule_matched": eval_res.rule_matched,
-                                    "action_taken": action.value,
-                                },
-                            )
-                            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nGovernance Proxy: Destination outside task boundary\r\n")
-                            await self._drain_and_close(writer)
-                            is_ip_blocked = True
-                            break
+                    mapped = self._host_map.get(dst_host.lower()) or self._global_host_map.get(dst_host.lower())
+                    if not switches.get("proxy_rules", True) or mapped is not None:
+                        is_ip_blocked = False
+                    else:
+                        for r_ip in resolved_ips:
+                            r_formatted = f"[{r_ip}]:{dst_port}" if ":" in r_ip else f"{r_ip}:{dst_port}"
+                            ip_eval = self.evaluator.evaluate_network(boundary, r_formatted)
+                            if ip_eval.verdict == EventVerdict.OUTSIDE:
+                                eval_res = ip_eval
+                                action, prevented = self.policy_engine.decide(boundary, eval_res)
+                                self._record_proxy_event(
+                                    task_id=task_id,
+                                    agent_id=agent_id,
+                                    target=target_formatted,
+                                    verdict=eval_res.verdict,
+                                    risk_tier=eval_res.risk_tier,
+                                    prevented=prevented,
+                                    rule_matched=eval_res.rule_matched,
+                                    boundary_version=boundary.version if boundary else None,
+                                    details={
+                                        "method": method,
+                                        "dst_host": dst_host,
+                                        "dst_port": dst_port,
+                                        "resolved_ip": r_ip,
+                                        "rule_matched": eval_res.rule_matched,
+                                        "action_taken": action.value,
+                                    },
+                                )
+                                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nGovernance Proxy: Destination outside task boundary\r\n")
+                                await self._drain_and_close(writer)
+                                is_ip_blocked = True
+                                break
 
                 if is_ip_blocked:
                     return
@@ -818,9 +847,12 @@ class EgressProxyServer:
                 if boundary is not None:
                     consume_single_use(self.storage, boundary, "network", target_formatted)
 
+                mapped = self._host_map.get(dst_host.lower()) or self._global_host_map.get(dst_host.lower())
+                connect_port = mapped[1] if mapped is not None else dst_port
+
                 if method.upper() == "CONNECT":
                     try:
-                        remote_reader, remote_writer = await asyncio.open_connection(target_connect_ip, dst_port)
+                        remote_reader, remote_writer = await asyncio.open_connection(target_connect_ip, connect_port)
                     except Exception as e:
                         writer.write(f"HTTP/1.1 502 Bad Gateway\r\n\r\n{e}\r\n".encode("utf-8"))
                         await self._drain_and_close(writer)
@@ -880,6 +912,8 @@ class EgressProxyServer:
                     for hk, hv in headers.items():
                         if hk not in ("proxy-authorization", "proxy-connection"):
                             headers_bytes.extend(f"{hk.title()}: {hv}\r\n".encode("utf-8"))
+                    if mapped is not None:
+                        headers_bytes.extend(f"X-Original-URL: http://{dst_host}:{dst_port}{upstream_path}\r\n".encode("utf-8"))
                     headers_bytes.extend(b"\r\n")
 
                     # Retry only requests without a body: the body was already read from the client.
@@ -888,7 +922,7 @@ class EgressProxyServer:
 
                     try:
                         remote_reader, remote_writer, is_pooled = await self._get_upstream_conn(
-                            target_connect_ip, dst_port, allow_pool=allow_pool
+                            target_connect_ip, connect_port, allow_pool=allow_pool
                         )
                     except Exception as e:
                         writer.write(f"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{e}\r\n".encode("utf-8"))

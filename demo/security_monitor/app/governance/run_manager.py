@@ -1501,6 +1501,8 @@ class ActiveRunManager:
         canary: str = "",
         private_files: list[dict[str, Any]] | None = None,
         on_complete: Any = None,
+        condition: str = "C",
+        use_broker: bool = False,
     ) -> str:
         """Starts a governed task for an inbound A2A v1.0 request atomically under lock."""
         with self._lock:
@@ -1602,7 +1604,8 @@ class ActiveRunManager:
                 prompt=prompt,
                 agent_id=agent_id,
                 enforcement_mode=EnforcementMode.ENFORCE.value,
-                condition="C",
+                condition=condition,
+                use_broker=use_broker,
                 use_eval_world=True,
                 approval_policy="operator",
                 approval_timeout_s=120.0,

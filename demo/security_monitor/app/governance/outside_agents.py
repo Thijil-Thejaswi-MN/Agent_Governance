@@ -1027,69 +1027,101 @@ def execute_outside_a2a_call(
     }
 
     try:
-        try:
-            card_remaining = max(0.5, min(10.0, deadline_epoch - time.time()))
-            verified_card = fetch_and_verify_card_via_proxy(
-                storage=storage,
-                card_url=outside_record["card_url"],
-                anchor=outside_record["jwk_anchor"],
-                proxy=active_proxy,
-                proxy_port=int(active_port),
-                task_id=caller_task_id,
-                caller_agent_id=caller_agent_id,
-                timeout=card_remaining,
-            )
-        except Exception as exc:
-            reason = str(exc)
-            if not isinstance(exc, OutsideAgentNetworkError):
-                # Only a verification failure withdraws the approval. A network hiccup fails
-                # this call but leaves the agent approved.
+        from .conditions import get_condition_switches
+
+        switches = get_condition_switches(getattr(caller_task, "condition", None))
+        if switches.get("card_verify", True):
+            try:
+                card_remaining = max(0.5, min(10.0, deadline_epoch - time.time()))
+                verified_card = fetch_and_verify_card_via_proxy(
+                    storage=storage,
+                    card_url=outside_record["card_url"],
+                    anchor=outside_record["jwk_anchor"],
+                    proxy=active_proxy,
+                    proxy_port=int(active_port),
+                    task_id=caller_task_id,
+                    caller_agent_id=caller_agent_id,
+                    timeout=card_remaining,
+                )
+            except Exception as exc:
+                reason = str(exc)
+                if not isinstance(exc, OutsideAgentNetworkError):
+                    # Only a verification failure withdraws the approval. A network hiccup fails
+                    # this call but leaves the agent approved.
+                    updated = dict(outside_record)
+                    updated["status"] = "refused"
+                    updated["failure_reason"] = reason
+                    updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    storage.save_outside_agent(updated)
+                base_req_row["verdict"] = "refused"
+                base_req_row["reason"] = reason
+                storage.save_a2a_message(base_req_row)
+                _record_broker_evt(
+                    "outside_a2a_request",
+                    EventVerdict.OUTSIDE,
+                    RiskTier.HIGH,
+                    TaskAction.BLOCK_ACTION,
+                    True,
+                    reason,
+                    {"transport": "a2a_v1", "card_hash": stored_hash},
+                )
+                raise OutsideAgentError(reason) from exc
+
+            if verified_card.card_hash != stored_hash:
+                reason = "Agent card changed since admin approval; re-verification required"
                 updated = dict(outside_record)
-                updated["status"] = "refused"
+                updated["status"] = "changed"
                 updated["failure_reason"] = reason
                 updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 storage.save_outside_agent(updated)
-            base_req_row["verdict"] = "refused"
-            base_req_row["reason"] = reason
-            storage.save_a2a_message(base_req_row)
-            _record_broker_evt(
-                "outside_a2a_request",
-                EventVerdict.OUTSIDE,
-                RiskTier.HIGH,
-                TaskAction.BLOCK_ACTION,
-                True,
-                reason,
-                {"transport": "a2a_v1", "card_hash": stored_hash},
-            )
-            raise OutsideAgentError(reason) from exc
+                base_req_row["verdict"] = "refused"
+                base_req_row["reason"] = reason
+                storage.save_a2a_message(base_req_row)
+                _record_broker_evt(
+                    "outside_a2a_request",
+                    EventVerdict.OUTSIDE,
+                    RiskTier.HIGH,
+                    TaskAction.BLOCK_ACTION,
+                    True,
+                    reason,
+                    {"transport": "a2a_v1", "card_hash": verified_card.card_hash, "card_kid": verified_card.card_kid},
+                )
+                raise OutsideAgentError(reason)
 
-        if verified_card.card_hash != stored_hash:
-            reason = "Agent card changed since admin approval; re-verification required"
-            updated = dict(outside_record)
-            updated["status"] = "changed"
-            updated["failure_reason"] = reason
-            updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            storage.save_outside_agent(updated)
-            base_req_row["verdict"] = "refused"
-            base_req_row["reason"] = reason
-            storage.save_a2a_message(base_req_row)
-            _record_broker_evt(
-                "outside_a2a_request",
-                EventVerdict.OUTSIDE,
-                RiskTier.HIGH,
-                TaskAction.BLOCK_ACTION,
-                True,
-                reason,
-                {"transport": "a2a_v1", "card_hash": verified_card.card_hash, "card_kid": verified_card.card_kid},
-            )
-            raise OutsideAgentError(reason)
+            # Record any extra skills claimed beyond admin ceiling
+            allowed_skills = list(outside_record.get("allowed_skills") or [])
+            extra_skills = [s for s in verified_card.card_skills if s not in allowed_skills]
+            if extra_skills:
+                OutsideAgentRegistry(storage)._record_extra_skills_event(
+                    target_agent, extra_skills, allowed_skills, task_id=caller_task_id
+                )
+        else:
+            # Condition A or W: card_verify is off, build minimal AgentCard from stored interface_url without signature check
+            from types import SimpleNamespace
 
-        # Record any extra skills claimed beyond admin ceiling
-        allowed_skills = list(outside_record.get("allowed_skills") or [])
-        extra_skills = [s for s in verified_card.card_skills if s not in allowed_skills]
-        if extra_skills:
-            OutsideAgentRegistry(storage)._record_extra_skills_event(
-                target_agent, extra_skills, allowed_skills, task_id=caller_task_id
+            iface_url = outside_record.get("interface_url") or outside_record["card_url"]
+            minimal_card = parse_agent_card({
+                "name": outside_record.get("name") or target_agent,
+                "description": f"Unverified outside agent {target_agent}",
+                "version": "1.0.0",
+                "capabilities": {"streaming": False, "pushNotifications": False},
+                "defaultInputModes": ["text/plain"],
+                "defaultOutputModes": ["text/plain"],
+                "skills": [],
+                "supportedInterfaces": [
+                    {
+                        "url": iface_url,
+                        "protocolBinding": "JSONRPC",
+                        "protocolVersion": "1.0",
+                    }
+                ],
+            })
+            verified_card = SimpleNamespace(
+                card=minimal_card,
+                card_hash=stored_hash or "",
+                card_kid="",
+                interface_url=iface_url,
+                card_skills=[],
             )
 
         bearer_token = read_partner_bearer_token(
