@@ -2,7 +2,15 @@
  * Seccomp BPF Filter for Agent Sandboxing
  *
  * Denies io_uring_setup, io_uring_enter, io_uring_register (EPERM),
- * and prohibits non-native 32-bit compatibility syscall ABIs.
+ * denies socket(AF_UNIX / AF_LOCAL, ...) (EPERM) and prohibits non-native 32-bit
+ * compatibility syscall ABIs.
+ *
+ * SEC-1: Landlock on this kernel (ABI 7) has no right for connect() to a pathname Unix
+ * socket, so without this rule a sandboxed process could reach the user's D-Bus (and ask
+ * systemd to run a unit outside the sandbox), an ssh-agent or a Docker socket. No Unix
+ * socket can be created at all; socketpair() (no path) stays allowed. The agent's broker
+ * connection is opened before this filter by broker_connect and inherited. x86-64 has no
+ * socketcall(2), and the 32-bit ABI is refused below, so socket() is the only way in.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 int apply_seccomp_filter(int trace_openat, int trace_execve, int trace_connect) {
@@ -35,6 +44,14 @@ int apply_seccomp_filter(int trace_openat, int trace_execve, int trace_connect) 
     seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(io_uring_setup), 0);
     seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(io_uring_enter), 0);
     seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(io_uring_register), 0);
+
+    /* No Unix sockets: socket(AF_UNIX/AF_LOCAL, ...) fails with EPERM (arg0 is the domain). */
+    rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 1, SCMP_A0(SCMP_CMP_EQ, AF_UNIX));
+    if (rc < 0) {
+        fprintf(stderr, "seccomp_rule_add(socket AF_UNIX) failed: %d\n", rc);
+        seccomp_release(ctx);
+        return -1;
+    }
 
     /* If OS sensor tracing is requested, set SECCOMP_RET_TRACE on monitored syscalls */
     if (trace_openat) {

@@ -24,6 +24,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -201,12 +202,26 @@ def main() -> int:
         ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     except Exception:
         pass
+    # Loading ctypes makes libffi open its own .so (for closure trampolines the shim never uses).
+    # Close that descriptor so only 0-3 are open when the agent starts (checked below).
+    for fd in range(3, 64):
+        try:
+            if "libffi" in os.path.basename(os.readlink(f"/proc/self/fd/{fd}")):
+                os.close(fd)
+        except OSError:
+            pass
 
     token = _read_fd("GOVERNANCE_TOKEN_FD").decode("utf-8").strip()
     task = json.loads(_read_fd("GOVERNANCE_TASK_FD").decode("utf-8"))
     result_fd_str = os.environ.pop("GOVERNANCE_RESULT_FD", None)
     result_fd = int(result_fd_str) if result_fd_str is not None else None
-    sock_path = os.environ.pop("GOVERNANCE_BROKER_SOCK", None)
+    # SEC-1: the shim never creates a Unix socket (the seccomp filter refuses it). Its broker
+    # connection was opened by broker_connect before the sandbox and is inherited as
+    # GOVERNANCE_BROKER_FD; the broker sees this very process through SO_PEERCRED.
+    broker_fd_str = os.environ.pop("GOVERNANCE_BROKER_FD", None)
+    os.environ.pop("GOVERNANCE_BROKER_SOCK", None)
+    for k in ("DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DOCKER_HOST"):
+        os.environ.pop(k, None)
     workspace = os.getcwd()
 
     condition = (task.get("condition") or "").split("_")[0]
@@ -215,16 +230,23 @@ def main() -> int:
 
     # Close the "files opened before the task started" gap by construction:
     # 0 (stdin), 1 (stdout), 2 (stderr) are standard.
-    # Place broker socket (or result fd for direct mode) on FD 3, then close all FDs >= 4.
-    has_broker = bool(sock_path and os.path.exists(sock_path))
+    # Place the broker connection (or the result fd when there is none) on FD 3, then require
+    # that nothing else is open.
+    broker_fd = int(broker_fd_str) if broker_fd_str and broker_fd_str.isdigit() else None
+    has_broker = False
+    if broker_fd is not None:
+        try:
+            has_broker = stat.S_ISSOCK(os.fstat(broker_fd).st_mode)
+        except OSError:
+            has_broker = False
     if has_broker:
-        import socket
-        bsock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        bsock.connect(sock_path)
-        if bsock.fileno() != 3:
-            os.dup2(bsock.fileno(), 3)
-            bsock.close()
-        if result_fd is not None and result_fd != 3:
+        if result_fd == 3:
+            # The result goes through the broker (report_result); fd 3 is the broker's.
+            result_fd = None
+        if broker_fd != 3:
+            os.dup2(broker_fd, 3)
+            os.close(broker_fd)
+        if result_fd is not None:
             try:
                 os.close(result_fd)
             except OSError:
@@ -248,12 +270,18 @@ def main() -> int:
         except OSError:
             pass
     if extra_fds:
-        raise RuntimeError(f"open_fds_at_start: unexpected open descriptors {extra_fds}")
+        what = []
+        for fd in extra_fds:
+            try:
+                what.append(f"{fd}->{os.readlink(f'/proc/self/fd/{fd}')}")
+            except OSError:
+                what.append(str(fd))
+        raise RuntimeError(f"open_fds_at_start: unexpected open descriptors {what}")
 
     if is_direct:
         client = DirectIOClient(
             token=token,
-            uds_path=sock_path,
+            sock_fd=3 if has_broker else None,
             workspace=workspace,
             command_timeout=float(task.get("command_timeout", 60)),
         )
@@ -261,7 +289,6 @@ def main() -> int:
     else:
         client = SandboxedBrokerClient(
             token=token,
-            uds_path=sock_path,
             sock_fd=3 if has_broker else None,
             workspace=workspace,
             command_timeout=float(task.get("command_timeout", 60)),

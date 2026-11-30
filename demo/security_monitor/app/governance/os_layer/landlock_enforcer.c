@@ -29,6 +29,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -152,15 +153,18 @@ static int isolate_user_and_mounts(uid_t host_uid, gid_t host_gid, int enforce_m
         return -1;
     }
 
-    // 1. Primary Security Guarantee: Mask /run/user/<host_uid> with an empty tmpfs
-    // Hides the host session D-Bus socket (/run/user/<uid>/bus) and systemd private socket
-    char run_user_path[256];
-    snprintf(run_user_path, sizeof(run_user_path), "/run/user/%u", host_uid);
+    // 1. Mask /run/user and /run/dbus with empty tmpfs (defense in depth; the seccomp filter
+    // refuses Unix sockets outright, SEC-1). The whole of /run/user, not /run/user/<uid>:
+    // inside the evaluation world getuid() is 0 while the session bus is /run/user/<host uid>.
+    (void)host_uid;
+    const char *masked[] = {"/run/user", "/run/dbus", NULL};
     struct stat st;
-    if (stat(run_user_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        if (mount("none", run_user_path, "tmpfs", 0, "") != 0 && enforce_mode) {
-            fprintf(stderr, "SECURITY_ERROR: failed to mount tmpfs over %s: %s\n", run_user_path, strerror(errno));
-            return -1;
+    for (int m = 0; masked[m]; m++) {
+        if (stat(masked[m], &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (mount("none", masked[m], "tmpfs", 0, "size=64k,mode=0755") != 0 && enforce_mode) {
+                fprintf(stderr, "SECURITY_ERROR: failed to mount tmpfs over %s: %s\n", masked[m], strerror(errno));
+                return -1;
+            }
         }
     }
 
@@ -839,13 +843,26 @@ static int rules_main(int argc, char **argv) {
     }
     close(ruleset_fd);
 
-    char status[512];
+    /* SEC-1: ask the kernel whether this process can still create a Unix socket. Under the
+     * seccomp filter it must fail with EPERM; anything else is reported, and the launcher
+     * refuses the task in ENFORCE (fail closed). */
+    const char *unix_sock = "allowed";
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe >= 0) {
+        close(probe);
+    } else if (errno == EPERM) {
+        unix_sock = "denied";
+    } else {
+        unix_sock = "error";
+    }
+
+    char status[640];
     snprintf(status, sizeof(status),
              "{\"enforcer\":\"rules\",\"isolation_level\":\"%s\",\"landlock_abi\":%d,\"landlock_applied\":true,\"rules_applied\":%d,"
              "\"rules_skipped_optional\":%d,\"tcp_connect_ports\":%d,\"net_restricted\":%s,\"scoped\":%s,"
-             "\"seccomp_filters\":%d,\"mode\":\"%s\",\"pid\":%d}\n",
+             "\"seccomp_filters\":%d,\"unix_socket_creation\":\"%s\",\"mode\":\"%s\",\"pid\":%d}\n",
              isolation, abi, applied, skipped, spec.n_ports, abi >= 4 ? "true" : "false",
-             abi >= 6 ? "true" : "false", read_seccomp_filter_count(), enforce_mode ? "enforce" : "observe",
+             abi >= 6 ? "true" : "false", read_seccomp_filter_count(), unix_sock, enforce_mode ? "enforce" : "observe",
              getpid());
     write_status(status_fd, status);
 

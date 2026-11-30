@@ -2079,7 +2079,7 @@ def main(argv: list[str] | None = None) -> int:
     # Fail fast when the compiled OS helpers are missing (for example in a fresh git worktree):
     # otherwise every governed task fails at start-up and the run records only errors.
     os_layer = Path(__file__).resolve().parent / "app" / "governance" / "os_layer"
-    missing = [n for n in ("landlock_enforcer", "seccomp_filter", "sensor") if not (os_layer / n).is_file()]
+    missing = [n for n in ("landlock_enforcer", "seccomp_filter", "sensor", "broker_connect") if not (os_layer / n).is_file()]
     if missing:
         print(
             "ERROR: compiled OS helpers are missing: " + ", ".join(missing) + f" in {os_layer}.\n"

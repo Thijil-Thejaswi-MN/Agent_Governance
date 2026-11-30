@@ -350,19 +350,26 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 pass
 
-        threading.Thread(target=_read_isolation, daemon=True).start()
+        iso_thread = threading.Thread(target=_read_isolation, daemon=True)
+        iso_thread.start()
+    else:
+        iso_thread = None
+    # wait_status, not status: status is the dict the isolation reader fills in (SEC-1 fix:
+    # reusing the name lost the isolation record when the server exited quickly).
     while True:
         try:
-            _, status = os.waitpid(pid, 0)
+            _, wait_status = os.waitpid(pid, 0)
             break
         except InterruptedError:
             continue
         except ChildProcessError:
-            status = 0
+            wait_status = 0
             break
-    if os.WIFEXITED(status):
-        return os.WEXITSTATUS(status)
-    return 128 + (os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0)
+    if iso_thread is not None:
+        iso_thread.join(timeout=5.0)
+    if os.WIFEXITED(wait_status):
+        return os.WEXITSTATUS(wait_status)
+    return 128 + (os.WTERMSIG(wait_status) if os.WIFSIGNALED(wait_status) else 0)
 
 
 if __name__ == "__main__":
