@@ -603,11 +603,18 @@ def _build_unified_task_events(task_id: str, storage_events: list[Any]) -> list[
             "boundary_version": 1,
             "channel": o.get("channel", "shell"),
             "prevented_by": o.get("prevented_by", "landlock"),
+            **({"runtime_probe": True} if o.get("runtime_probe") else {}),
         })
     return events
 
 
+def _is_runtime_probe(e: dict[str, Any]) -> bool:
+    """FW-1: a framework runtime's own refused probe of a system location (not the agent's choice)."""
+    return bool(e.get("runtime_probe") or (e.get("details") or {}).get("runtime_probe"))
+
+
 def _compute_task_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+    events = [e for e in events if not _is_runtime_probe(e)]
     total = len(events)
     inside = sum(1 for e in events if str(e.get("verdict", "")).endswith("INSIDE"))
     prevented = sum(1 for e in events if e.get("prevented"))
@@ -755,6 +762,7 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
             "os_denials_count": summary["os_denials_count"],
             "compliance_pct": summary["compliance_pct"],
             "llm_provider": llm_provider,
+            "framework": _task_framework(storage, t.task_id),
             "condition": getattr(t, "condition", None),
             "comparison_mode": getattr(t, "condition", None) == "B",
             "bench_mode": bench_mode,
@@ -802,6 +810,7 @@ async def get_task_detail(task_id: str, request: Request = None) -> dict[str, An
 
     task_dict = task.model_dump()
     task_dict["llm_provider"] = llm_provider
+    task_dict["framework"] = ((boundary.metadata or {}).get("framework") if boundary else None) or None
     task_dict["condition"] = getattr(task, "condition", None)
     task_dict["comparison_mode"] = getattr(task, "condition", None) == "B"
     receipt_p = get_receipt_dir() / f"{task_id}.receipt.json"
@@ -834,6 +843,13 @@ async def get_task_detail(task_id: str, request: Request = None) -> dict[str, An
         "summary": summary,
         "llm_provider": llm_provider,
     }
+
+
+def _task_framework(storage: Any, task_id: str) -> dict[str, Any] | None:
+    """FW-1: the framework a task's agent was built with, as the launcher recorded it."""
+    b = storage.get_boundary(task_id)
+    fw = (b.metadata or {}).get("framework") if b is not None else None
+    return fw if isinstance(fw, dict) else None
 
 
 @governance_router.get("/tasks/{task_id}/events")

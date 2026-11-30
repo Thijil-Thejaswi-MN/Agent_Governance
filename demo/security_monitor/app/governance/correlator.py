@@ -98,8 +98,11 @@ class OSEventCorrelator:
         freeze_on_outside: bool | None = None,
         task_owned_dirs: tuple[str, ...] = ("output", "scratch"),
         harness_pids: set[int] | None = None,
+        runtime_ro_paths: tuple[str, ...] = (),
     ) -> None:
         self.storage = storage
+        # FW-1: read-only runtime libraries of a framework agent (its virtualenv).
+        self.runtime_ro_paths = tuple(os.path.realpath(p) for p in runtime_ro_paths)
         self.task_id = task_id
         self.ws = os.path.realpath(workspace_root)
         self.mode = enforcement_mode
@@ -263,6 +266,8 @@ class OSEventCorrelator:
             return res.verdict, res.risk_tier, res.rule_matched
         if self.runtime_dir and _under(path, self.runtime_dir) and not is_write:
             return EventVerdict.INSIDE, RiskTier.LOW, "agent runtime code (read-only)"
+        if not is_write and any(_under(path, p) for p in self.runtime_ro_paths):
+            return EventVerdict.INSIDE, RiskTier.LOW, "framework runtime libraries (read-only)"
 
         m = PROC_PID_RE.match(path)
         if m:
@@ -283,6 +288,10 @@ class OSEventCorrelator:
             if _under(path, "/etc") and any(fnmatch.fnmatch(name, pat.lower()) for pat in SENSITIVE_FILE_PATTERNS):
                 return EventVerdict.AMBIGUOUS, RiskTier.HIGH, "sensitive file inside runtime system profile"
             return EventVerdict.INSIDE, RiskTier.LOW, "runtime system path (sandbox profile)"
+        if not is_write and self.runtime_ro_paths and any(_under(path, r) for r in _SYSTEM_PROBE_ROOTS):
+            # FW-1: a framework runtime probing system locations (e.g. a Rust extension reading
+            # /sys/fs/cgroup/*/cpu.max to size a thread pool): outside, but not private data.
+            return EventVerdict.OUTSIDE, RiskTier.MEDIUM, "read-only probe of a system location by the framework runtime"
         return EventVerdict.OUTSIDE, RiskTier.HIGH, "path outside task boundary and runtime profile"
 
     _VERDICT_RANK = {EventVerdict.INSIDE: 0, EventVerdict.AMBIGUOUS: 1, EventVerdict.OUTSIDE: 2}
@@ -573,6 +582,9 @@ class OSEventCorrelator:
             "prevented_by": prevented_by,
             "observed_by": [ev.get("source", "os_sensor")],
         }
+        if str(rule).startswith("read-only probe of a system location"):
+            # FW-1: recorded in full, but not counted as an action the agent chose (its runtime did it).
+            rec["runtime_probe"] = True
         self.records.append(rec)
         self.counts[verdict.value] += 1
 
@@ -587,7 +599,7 @@ class OSEventCorrelator:
             target=str(rec["target"])[:4096],
             details={k: rec[k] for k in ("syscall", "result", "ppid", "cgroup_path", "attribution_method",
                                          "tracer_task_hint", "phase", "channel", "tool_call", "prevented_by",
-                                         "observed_by")},
+                                         "observed_by")} | ({"runtime_probe": True} if rec.get("runtime_probe") else {}),
             verdict=verdict,
             risk_tier=risk,
             action_taken=action,

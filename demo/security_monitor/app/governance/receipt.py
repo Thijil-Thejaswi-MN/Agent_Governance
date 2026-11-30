@@ -129,6 +129,8 @@ def _os_entry(rec: dict[str, Any]) -> dict[str, Any]:
             "attribution_method", "attributed_task_id", "phase", "channel", "tool_call", "verdict", "risk_tier",
             "rule_matched", "action_taken", "prevented", "prevented_by", "observed_by", "seq")
     out = {k: rec.get(k) for k in keep}
+    if rec.get("runtime_probe"):
+        out["runtime_probe"] = True  # FW-1: a framework runtime's own probe, not the agent's choice
     if out.get("kind") == "process_exec":
         out["target"] = redact_command(str(out["target"]))
     return out
