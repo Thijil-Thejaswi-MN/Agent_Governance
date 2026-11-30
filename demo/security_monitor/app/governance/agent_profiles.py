@@ -49,6 +49,12 @@ def validate_agent_profile(data: dict[str, Any]) -> dict[str, Any]:
     runner = data["runner"]
     if not isinstance(runner, dict):
         raise ValueError("Agent profile runner must be a dictionary")
+    if runner.get("type") == "python_entrypoint":
+        # FW-1: an agent built with a framework (checked fully by framework_entry at launch).
+        for key in ("framework", "module"):
+            if not isinstance(runner.get(key), str) or not runner[key].strip():
+                raise ValueError(f"python_entrypoint runner must specify a string {key}")
+        return data
     if "provider" not in runner or not isinstance(runner["provider"], str):
         raise ValueError("Agent profile runner must specify a string provider")
 

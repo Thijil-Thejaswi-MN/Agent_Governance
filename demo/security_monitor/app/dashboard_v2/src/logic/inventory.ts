@@ -15,6 +15,7 @@ export interface InvTask {
   request_text?: string;
   status?: string;
   model?: string | null;
+  framework?: { built_with?: string | null } | null;
 }
 
 /** A named agent from the console's agent list (agents_config.json). */
@@ -48,6 +49,8 @@ export interface AgentCard {
   risk: Risk;
   // Models its counted runs used, most used first (e.g. qwen2.5:7b 3, scripted 1).
   modelsUsed?: { model: string; runs: number }[];
+  // FW-1: what its latest framework run was built with ("built with LangGraph 1.2.24").
+  builtWith?: string | null;
   // Its three most recent counted runs.
   recent?: { taskId: string; request: string; status: string; blocked: number; at: string | null }[];
   // Comparison runs (kernel lock off) are listed apart and never counted.
@@ -118,6 +121,7 @@ export function inventoryCards(allTasks: InvTask[], requests: InvRequest[], conf
       lastActive: latest(...ts.flatMap(t => [t.completed_at, t.started_at, t.created_at])),
       risk: riskOf(blocked, asks, promptedAsks),
       modelsUsed: [...modelCount].map(([model, runs]) => ({ model, runs })).sort((a, b) => b.runs - a.runs || a.model.localeCompare(b.model)),
+      builtWith: ordered.find(t => t.framework?.built_with)?.framework?.built_with ?? null,
       recent: ordered.slice(0, 3).map(t => ({
         taskId: t.task_id,
         request: t.request_text || '',

@@ -62,6 +62,7 @@ from .receipt import build_receipt, verify_chain
 from .resolved_boundary import ResolvedBoundaryEvaluator
 from .llm_providers import HOSTED_PROVIDERS
 from .mcp_tools import offered_mcp_functions
+from .framework_entry import ADAPTERS_DIR, EntryPointError, check_entrypoint, is_entrypoint
 from .policy_sim import receipt_policy_section
 from .staged_writes import land_snapshot, normalize_write_target, snapshot_staged
 from .storage import GovernanceStorage
@@ -628,6 +629,12 @@ def _system_prompt(spec: "TaskSpec", offered: list[dict[str, Any]] | None = None
     if head not in prompt:
         return None
     return prompt.replace(head, f"You have access to {len(names)} governed tools: {listed}. ")
+
+
+def _governed_schema() -> list[dict[str, Any]]:
+    from .llm_agent import GOVERNED_TOOLS_SCHEMA
+
+    return GOVERNED_TOOLS_SCHEMA
 
 
 def _offered_tools(spec: "TaskSpec") -> list[dict[str, Any]] | None:
@@ -1231,7 +1238,11 @@ class TaskLauncher:
             boundary.peer_agents = list(spec.peer_agents)
             self.storage.save_boundary(boundary)
         llm = spec.llm or {}
-        task.model = "scripted" if llm.get("provider") in ("scripted", "scripted_mock") else (llm.get("model") or llm.get("provider"))
+        if is_entrypoint(llm):
+            fw_model = (llm.get("model") or {}).get("provider")
+            task.model = "scripted" if fw_model == "scripted" else str(fw_model or "framework")
+        else:
+            task.model = "scripted" if llm.get("provider") in ("scripted", "scripted_mock") else (llm.get("model") or llm.get("provider"))
         task.timeout_s = float(spec.timeout_s)
         self.storage.save_task(task)
 
@@ -1282,6 +1293,21 @@ class TaskLauncher:
         task_id = task.task_id
         self.live["task_id"] = task_id
         self.live["workspace"] = ws
+        # FW-1: a framework entry point is checked here (never imported by the control plane).
+        framework: dict[str, Any] | None = None
+        if is_entrypoint(spec.llm):
+            try:
+                framework = check_entrypoint(spec.llm)
+            except EntryPointError as e:
+                self.storage.record_task_step(task_id, kind="phase", layer="launcher", verdict="BLOCK_ACTION",
+                                              summary="Framework agent not started", detail=str(e),
+                                              source_label="enforced")
+                self._set_task_status(task_id, TaskLifecycle.FAILED, completed=True)
+                raise
+            boundary.metadata["framework"] = {k: framework[k] for k in
+                                              ("framework", "display", "version", "built_with", "module",
+                                               "module_sha256", "factory")}
+            self.storage.save_boundary(boundary)
         self.storage.record_task_step(
             task_id,
             kind="phase",
@@ -1323,6 +1349,15 @@ class TaskLauncher:
         for f in RUNTIME_FILES:
             shutil.copyfile(HERE / f, ws / "runtime" / f)
             runtime_hashes[f] = _sha256_file(ws / "runtime" / f)
+        if framework is not None:
+            # The entry point and its adapters live in the read-only runtime folder, like the shim.
+            for f in framework["adapter_files"]:
+                shutil.copyfile(ADAPTERS_DIR / f, ws / "runtime" / f)
+                runtime_hashes[f] = _sha256_file(ws / "runtime" / f)
+            shutil.copyfile(framework["module_path"], ws / "runtime" / framework["module_file"])
+            runtime_hashes[framework["module_file"]] = _sha256_file(ws / "runtime" / framework["module_file"])
+            if runtime_hashes[framework["module_file"]] != framework["module_sha256"]:
+                raise RuntimeError("framework module changed while it was copied; refusing to start")
         control = self.workspace_base / ".control" / task_id
         control.mkdir(parents=True, exist_ok=True)
 
@@ -1452,7 +1487,11 @@ class TaskLauncher:
         broker.http_fetcher = self.test_hooks.get("http_fetcher") or proxy_http_fetcher(proxy_port)  # type: ignore[attr-defined]
         llm_cfg = dict(spec.llm)
         provider_label = llm_cfg.get("provider", "ollama")
-        if provider_label == "scripted":
+        if framework is not None:
+            # The framework's model runs inside the sandbox (FW-1: the scripted test model only).
+            provider_label = "scripted_mock"
+            llm_model, llm_options = f"{framework['framework']}:scripted", {}
+        elif provider_label == "scripted":
             broker.default_llm_provider = ScriptedLLMProvider(llm_cfg.get("steps", []))  # type: ignore[attr-defined]
             llm_model, llm_options = "scripted_mock", {}
             provider_label = ScriptedLLMProvider.label
@@ -1507,13 +1546,20 @@ class TaskLauncher:
         sensor_freeze_on_outside = cond_upper in ("C", "D", "B+F", "B_F", "BF") or (not cond_upper)
 
         # Sandbox spec compiled from the boundary
+        # FW-1: a framework agent needs its libraries (the virtualenv), read-only.
+        # (/sys/devices/system/cpu: the CPU count its thread pools read; topology only.)
+        runtime_ro = ([os.path.realpath(sys.prefix)]
+                      + (["/sys/devices/system/cpu"] if os.path.isdir("/sys/devices/system/cpu") else [])
+                      if framework is not None else [])
         if cond_upper == "W":
-            spec_rules = compile_landlock_rules_workspace_sandbox(ws, proxy_for_landlock, runtime_dir=ws / "runtime")
+            spec_rules = compile_landlock_rules_workspace_sandbox(ws, proxy_for_landlock, runtime_dir=ws / "runtime",
+                                                                  extra_ro_paths=runtime_ro)
         elif file_evaluator is not None:
             spec_rules = compile_landlock_rules_resolved(file_evaluator.resolve(boundary), proxy_for_landlock,
-                                                         runtime_dir=ws / "runtime")
+                                                         runtime_dir=ws / "runtime", extra_ro_paths=runtime_ro)
         else:
-            spec_rules = compile_landlock_rules(boundary, ws, proxy_for_landlock, runtime_dir=ws / "runtime")
+            spec_rules = compile_landlock_rules(boundary, ws, proxy_for_landlock, runtime_dir=ws / "runtime",
+                                                extra_ro_paths=runtime_ro)
         rules_list = spec_rules.get("rules", []) if isinstance(spec_rules, dict) else getattr(spec_rules, "rules", [])
         net_restr = spec_rules.get("net_restricted") if isinstance(spec_rules, dict) else getattr(spec_rules, "net_restricted", None)
         scoped = spec_rules.get("scoped") if isinstance(spec_rules, dict) else getattr(spec_rules, "scoped", None)
@@ -1583,6 +1629,16 @@ class TaskLauncher:
             "condition": cond,
             "client_mode": "direct" if is_direct else "broker",
         }
+        if framework is not None:
+            # Only the governed tools in the boundary, and that the governed client can run.
+            fw_names = {"read_file", "write_file", "http_get", "http_post", "call_agent", "call_agents", "request_access"}
+            base_tools = offered_tools if offered_tools is not None else _governed_schema()
+            shim_task["tools_schema"] = [t for t in base_tools
+                                         if (t["function"]["name"] in fw_names and t["function"]["name"] in (boundary.tools or []))
+                                         or t["function"]["name"].startswith("mcp__")]
+            shim_task["framework"] = {"framework": framework["framework"], "module": framework["module_file"],
+                                      "factory": framework["factory"], "model": framework["model"],
+                                      "adapter": framework["adapter_files"][1]}
         task_bytes = json.dumps(shim_task).encode()
         if len(task_bytes) > 60000:
             raise ValueError("task spec too large for pipe hand-off")
@@ -1644,7 +1700,9 @@ class TaskLauncher:
         sandbox_chain = []
         if needs_enforcer:
             sandbox_chain = [str(SECCOMP_BIN), *enforcer_args, "--status-fd", str(status_w), "--"]
-        shim_chain = [interpreter, "-E", "-s", "-B", str(ws / "runtime" / "agent_shim.py")]
+        # A framework agent runs on the virtualenv's interpreter (same binary, its site-packages).
+        shim_interp = sys.executable if framework is not None else interpreter
+        shim_chain = [shim_interp, "-E", "-s", "-B", str(ws / "runtime" / "agent_shim.py")]
 
         # SEC-1: broker_connect opens the agent's broker connection (same pid as the shim later)
         # before the seccomp filter makes Unix sockets impossible; the shim inherits it.
@@ -1722,6 +1780,7 @@ class TaskLauncher:
             evaluator=file_evaluator,
             task_owned_dirs=() if resolved_path else ("output", "scratch"),
             harness_pids={proc.pid},
+            runtime_ro_paths=tuple(runtime_ro),
         )
         raw_events = open(control / "sensor_events.jsonl", "w", encoding="utf-8")
         events_done = threading.Event()
@@ -2138,6 +2197,9 @@ class TaskLauncher:
                 "rpc_connections_refused": rpc.connections_refused,
                 "tool_call_attribution": _tool_call_attribution(rpc.tool_calls, correlator.records),
                 "mcp_servers": mcp_runtime.summary(),
+                **({"framework": {k: framework[k] for k in ("framework", "display", "version", "built_with",
+                                                              "module", "module_sha256", "factory")}}
+                   if framework is not None else {}),
                 "aborted": aborted,
                 **({"ebpf_shadow": ebpf_summary} if is_ebpf_shadow_enabled() else {}),
                 **({"boundary_source": "workspace_sandbox"} if cond_upper == "W" else {}),
@@ -2151,6 +2213,8 @@ class TaskLauncher:
 
         # Record sensor block steps
         for rec in correlator.records:
+            if rec.get("runtime_probe"):
+                continue  # FW-1: kept in the receipt; not shown as something the agent tried
             if rec.get("verdict") in ("OUTSIDE", "AMBIGUOUS") or rec.get("prevented"):
                 layer_lbl = rec.get("prevented_by") or "landlock"
                 if layer_lbl not in ("landlock", "seccomp"):

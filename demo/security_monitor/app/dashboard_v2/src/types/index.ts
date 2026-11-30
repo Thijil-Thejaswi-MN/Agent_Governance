@@ -23,6 +23,8 @@ export interface TaskRecord {
   prevented_count: number;
   compliance_pct: number;
   llm_provider?: string;
+  /** FW-1: the framework the agent was built with, as the launcher recorded it. */
+  framework?: TaskFramework | null;
   os_denials_count?: number;
   condition?: string | null;
   comparison_mode?: boolean;
@@ -655,6 +657,17 @@ export interface A2APendingApproval {
   justification: string;
   requested_at?: string;
   status: string;
+}
+
+/** FW-1: the framework a governed agent was built with. */
+export interface TaskFramework {
+  framework: string;
+  display: string;
+  version: string | null;
+  built_with: string;
+  module: string;
+  module_sha256: string;
+  factory: string;
 }
 
 /** One MCP tool call as the broker recorded it (MCP-1). */

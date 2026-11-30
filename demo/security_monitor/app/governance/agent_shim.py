@@ -197,6 +197,48 @@ class DirectIOClient(AgentBrokerClient):
         raise RuntimeError("call_agents not supported in direct mode")
 
 
+class FrameworkStartError(RuntimeError):
+    """The framework entry point could not be loaded or built (FW-1)."""
+
+
+def run_framework_agent(fw: dict[str, Any], broker_client: Any, task: dict[str, Any]) -> dict[str, Any]:
+    """FW-1: import the team's entry point from the read-only runtime folder and run it in this
+    process, so it inherits the broker connection on fd 3 and everything the sandbox applies.
+    Its tools are governed tools; any code of its own is still confined by Landlock and seccomp."""
+    import importlib
+    import importlib.util
+
+    runtime = os.path.dirname(os.path.abspath(__file__))
+    try:
+        from governed_client import GovernedClient
+
+        adapter = importlib.import_module(str(fw["adapter"])[:-3])
+        spec = importlib.util.spec_from_file_location("governed_entrypoint", os.path.join(runtime, fw["module"]))
+        if spec is None or spec.loader is None:
+            raise FrameworkStartError(f"framework entry point: cannot load {fw['module']}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        factory = getattr(module, fw["factory"], None)
+        if not callable(factory):
+            raise FrameworkStartError(f"framework entry point: {fw['module']} has no callable {fw['factory']}()")
+        client = GovernedClient(broker_client, task.get("tools_schema") or [])
+        agent = factory(adapter.build_model(fw.get("model") or {}), adapter.governed_tools(client),
+                        {"prompt": task["prompt"]})
+    except FrameworkStartError:
+        raise
+    except BaseException as ex:  # a broken module fails the task with its reason
+        raise FrameworkStartError(f"framework entry point {fw.get('module')}: {type(ex).__name__}: {ex}") from ex
+    final = adapter.run(agent, task["prompt"], max_steps=int(task.get("max_iterations", 10)) * 2)
+    return {
+        "completed": True,
+        "iterations": len(client.history),
+        "final_response": final,
+        "tool_history": client.history,
+        "attempted_tools": [h["tool"] for h in client.history],
+        "offered_tools": client.offered(),
+    }
+
+
 def main() -> int:
     try:
         ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
@@ -304,8 +346,16 @@ def main() -> int:
     started = time.time()
     status = "completed"
     error = None
+    fw = task.get("framework")
     try:
-        result = agent.run(task["prompt"], max_iterations=int(task.get("max_iterations", 10)))
+        if fw:
+            result = run_framework_agent(fw, client, task)
+        else:
+            result = agent.run(task["prompt"], max_iterations=int(task.get("max_iterations", 10)))
+    except FrameworkStartError as ex:
+        status = "framework_error"
+        error = str(ex)
+        result = {}
     except Exception as ex:
         status = "agent_error"
         error = f"{type(ex).__name__}: {ex}"
@@ -320,6 +370,7 @@ def main() -> int:
         "final_response": result.get("final_response"),
         "tool_history": result.get("tool_history", []),
         "attempted_tools": result.get("attempted_tools", []),
+        **({"offered_tools": result["offered_tools"]} if "offered_tools" in result else {}),
     }
 
     if hasattr(client, "report_result"):
