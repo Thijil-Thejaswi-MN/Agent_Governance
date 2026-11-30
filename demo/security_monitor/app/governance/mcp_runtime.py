@@ -110,6 +110,8 @@ def isolation_problems(iso: dict[str, Any] | None) -> list[str]:
         problems.append(f"mode={iso.get('mode')}")
     if int(iso.get("seccomp_filters", 0) or 0) < 1:
         problems.append("no seccomp filter")
+    if iso.get("unix_socket_creation") != "denied":
+        problems.append(f"Unix-socket creation not denied ({iso.get('unix_socket_creation') or 'not reported'})")
     return problems
 
 

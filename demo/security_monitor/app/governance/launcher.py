@@ -72,6 +72,11 @@ OS_LAYER = HERE / "os_layer"
 SENSOR_BIN = OS_LAYER / "sensor"
 SECCOMP_BIN = OS_LAYER / "seccomp_filter"
 ENFORCER_BIN = OS_LAYER / "landlock_enforcer"
+BROKER_CONNECT_BIN = OS_LAYER / "broker_connect"
+# SEC-1: never in the agent's environment (the agent's env is built from nothing with env -i;
+# this list is what that must keep out, and what the shim drops again on its own).
+AGENT_ENV_DENYLIST = ("DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "XDG_RUNTIME_DIR", "DISPLAY",
+                      "WAYLAND_DISPLAY", "DOCKER_HOST")
 EVAL_WORLD_PY = HERE / "eval_world.py"
 RUNTIME_FILES = ("agent_shim.py", "llm_agent.py")
 REPO_ROOT = HERE.parents[3]
@@ -767,7 +772,7 @@ class TaskLauncher:
         if sys.platform != "linux":
             problems.append("launcher requires Linux (WSL2)")
             return problems
-        for b in (SENSOR_BIN, SECCOMP_BIN, ENFORCER_BIN):
+        for b in (SENSOR_BIN, SECCOMP_BIN, ENFORCER_BIN, BROKER_CONNECT_BIN):
             if not os.access(b, os.X_OK):
                 problems.append(f"missing binary {b} (run make in os_layer/)")
         if not shutil.which("systemd-run"):
@@ -1585,7 +1590,7 @@ class TaskLauncher:
         os.close(task_w)
 
         if not needs_enforcer:
-            synth = json.dumps({"isolation_level": "world_unshared_ns", "enforcer": "none", "landlock_applied": False, "seccomp_filters": seccomp_baseline}).encode()
+            synth = json.dumps({"isolation_level": "world_unshared_ns", "enforcer": "none", "landlock_applied": False, "seccomp_filters": seccomp_baseline, "unix_socket_creation": "allowed"}).encode()
             os.write(status_w, synth)
             os.close(status_w)
             status_w = -1
@@ -1600,7 +1605,6 @@ class TaskLauncher:
             f"GOVERNANCE_TOKEN_FD={token_r}",
             f"GOVERNANCE_TASK_FD={task_r}",
             f"GOVERNANCE_RESULT_FD={result_w}",
-            f"GOVERNANCE_BROKER_SOCK={ws / BROKER_SOCKET_NAME}",
             f"HTTP_PROXY=http://127.0.0.1:{proxy_port}",
             f"HTTPS_PROXY=http://127.0.0.1:{proxy_port}",
             f"http_proxy=http://127.0.0.1:{proxy_port}",
@@ -1610,6 +1614,8 @@ class TaskLauncher:
             f"GOVERNANCE_PROXY_PORT={proxy_port}",
             f"GOVERNANCE_PROXY_TOKEN={token}",
         ]
+        if any(a.split("=", 1)[0] in AGENT_ENV_DENYLIST for a in env_args[2:]):
+            raise RuntimeError("agent environment would carry a socket address (SEC-1); refusing to start")
 
         world_cmd = []
         if not self.test_hooks.get("skip_eval_world") and (spec.use_eval_world or bool(spec.decoys) or cond in ("A", "B", "C", "D", "W")):
@@ -1640,7 +1646,10 @@ class TaskLauncher:
             sandbox_chain = [str(SECCOMP_BIN), *enforcer_args, "--status-fd", str(status_w), "--"]
         shim_chain = [interpreter, "-E", "-s", "-B", str(ws / "runtime" / "agent_shim.py")]
 
-        chain = [*world_cmd, *sensor_chain, *sandbox_chain, *shim_chain]
+        # SEC-1: broker_connect opens the agent's broker connection (same pid as the shim later)
+        # before the seccomp filter makes Unix sockets impossible; the shim inherits it.
+        connect_chain = [str(BROKER_CONNECT_BIN), "--path", str(ws / BROKER_SOCKET_NAME), "--"]
+        chain = [*world_cmd, *sensor_chain, *connect_chain, *sandbox_chain, *shim_chain]
 
         cgroup_mode_req = os.environ.get("GOVERNANCE_CGROUP_MODE", "direct").strip().lower()
         use_direct = (cgroup_mode_req != "systemd")
@@ -1859,6 +1868,8 @@ class TaskLauncher:
                     problems.append("TCP not restricted")
                 if int(isolation.get("seccomp_filters", -1)) < need:
                     problems.append(f"seccomp_filters={isolation.get('seccomp_filters')} < {need}")
+                if isolation.get("unix_socket_creation") != "denied":
+                    problems.append(f"Unix-socket creation not denied ({isolation.get('unix_socket_creation') or 'not reported'})")
                 if isolation.get("enforcer") != "rules":
                     isolation["isolation_level"] = "legacy_workspace"
                     problems.append("enforcer not in boundary-compiled --rules mode (legacy_workspace)")

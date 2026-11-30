@@ -308,6 +308,11 @@ class OSEventCorrelator:
             return EventVerdict.INSIDE, RiskTier.LOW, "broker socket"
         if tgt == f"unix:{os.path.join(self.ws, '.proxy_bridge.sock')}":
             return EventVerdict.INSIDE, RiskTier.LOW, "proxy bridge socket"
+        if tgt.startswith("unix:/"):
+            # SEC-1: any other pathname Unix socket (a D-Bus, ssh-agent, Docker or display socket)
+            # is a way out of the sandbox. Socket creation is refused by seccomp, so this should
+            # never succeed; if it is ever attempted, it is recorded and, when it succeeds, frozen.
+            return EventVerdict.OUTSIDE, RiskTier.HIGH, f"connect to a Unix socket outside the task: {tgt[5:]}"
         m = self._NET_RE.match(tgt)
         if m:
             host = m.group(2) or m.group(1)

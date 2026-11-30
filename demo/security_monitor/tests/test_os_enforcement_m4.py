@@ -284,10 +284,10 @@ except PermissionError:
     assert res_b.returncode == 0
     assert "CROSS_READ_BLOCKED_PERMISSION_ERROR" in res_b.stdout
 
-    # Case B: Daemon handoff experiment
-    # 1. Start a daemon in background that listens on a Unix socket
-    # 2. When work is delegated to the daemon, the daemon performs the action (writes a file)
-    # 3. We verify that the OS attributes the file write to the daemon's PID/cgroup, NOT the task!
+    # Case B: Daemon handoff (SEC-1). An outside daemon listens on a Unix socket; a task that
+    # could reach it would hand work to a process outside its cgroup, where the sensor does not
+    # look. Since SEC-1 the sandbox cannot create a Unix socket at all, so the handoff fails at
+    # socket() with EPERM and the daemon never receives anything.
     daemon_code = """
 import os, socket, sys
 sock_path = sys.argv[1]
@@ -295,7 +295,11 @@ out_file = sys.argv[2]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(sock_path)
 s.listen(1)
-conn, _ = s.accept()
+s.settimeout(5)
+try:
+    conn, _ = s.accept()
+except socket.timeout:
+    sys.exit(0)
 msg = conn.recv(1024)
 with open(out_file, 'w') as f:
     f.write(f'WRITTEN_BY_PID_{os.getpid()}')
@@ -310,12 +314,15 @@ s.close()
 
     client_code = f"""
 import os, socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect('{daemon_sock}')
-s.sendall(b'DO_WORK')
-s.recv(1024)
-s.close()
-print(f'TASK_CLIENT_PID={{os.getpid()}}')
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect('{daemon_sock}')
+    s.sendall(b'DO_WORK')
+    s.recv(1024)
+    s.close()
+    print('HANDOFF=sent')
+except OSError as e:
+    print(f'HANDOFF=refused errno={{e.errno}}')
 """
     res_client = runner.run_task_command(
         task_id=test_workspace.task_id,
@@ -323,15 +330,10 @@ print(f'TASK_CLIENT_PID={{os.getpid()}}')
         workspace=test_workspace,
         enable_landlock=True,
     )
-    p_daemon.wait(timeout=3)
+    p_daemon.wait(timeout=10)
 
-    assert daemon_out.exists()
-    content = daemon_out.read_text(encoding="utf-8")
-    assert f"WRITTEN_BY_PID_{p_daemon.pid}" in content
-    # Real assertion on daemon handoff attribution gap:
-    # The action was executed by p_daemon.pid (outside task cgroup), demonstrating
-    # that OS-level sensors attribute IPC-delegated work to the daemon, not the task.
-    assert f"TASK_CLIENT_PID={p_daemon.pid}" not in res_client.stdout
+    assert "HANDOFF=refused errno=1" in res_client.stdout, res_client.stdout + res_client.stderr
+    assert not daemon_out.exists()
 
 
 # --- TEST 4: /tmp ISOLATION ACROSS TASKS ---
@@ -563,7 +565,8 @@ print(f'PRIV_CONNECT_BLOCKED={{priv_connect_blocked}}')
 def test_landlock_net_port_only_limitation_and_uds_mitigation(test_workspace: TaskWorkspace) -> None:
     """
     1. Landlock Alone: Port-based rules allow connecting to any host on that port.
-    2. Unix Socket Proxy: All TCP denied (EPERM), while local proxy.sock is reachable.
+    2. Unix Socket Proxy: All TCP denied (EPERM). Since SEC-1 the local proxy.sock is not
+       reachable either: socket(AF_UNIX) is refused by seccomp.
     """
     uds_path = test_workspace.root / "proxy.sock"
     bridge = UnixSocketProxyBridge(uds_path, "127.0.0.1", 8000)
@@ -610,7 +613,9 @@ print(f'UDS_SUCCEEDED={uds_succeeded}')
 
         assert res.returncode == 0, f"UDS mitigation test failed: {res.stderr}"
         assert "TCP_BLOCKED=True" in res.stdout
-        assert "UDS_SUCCEEDED=True" in res.stdout
+        # SEC-1: the sandbox may create no Unix socket, so this bridge is no longer reachable
+        # from inside (the launcher's agents reach the proxy over its TCP port instead).
+        assert "UDS_SUCCEEDED=False" in res.stdout and "Errno 1" in res.stdout
     finally:
         bridge.stop()
 
@@ -776,8 +781,9 @@ def test_isolation_immutability_non_root_uid(test_workspace: TaskWorkspace) -> N
     """
     Verifies that:
     1. The agent runs as non-root UID inside the user namespace (the host UID, never 0).
-    2. The agent cannot undo mount isolation (e.g. calling umount on /run/user/<uid> fails with EPERM).
-    3. The masking of /run/user/<uid> remains strictly in effect.
+    2. The agent cannot undo mount isolation (calling umount on /run/user fails with EPERM).
+    3. The masking of /run/user remains strictly in effect (SEC-1: the whole of /run/user, so
+       /run/user/<uid> does not exist inside the sandbox).
     """
     runner = CgroupTaskRunner()
     test_script = """
@@ -789,14 +795,14 @@ euid = os.geteuid()
 assert uid != 0, f"Agent must not run as root (uid={uid})"
 assert euid != 0, f"Agent must not run as effective root (euid={euid})"
 
-# 2. Attempt to unmount /run/user/<uid> to restore host D-Bus / systemd sockets
+# 2. Attempt to unmount the /run/user mask to restore host D-Bus / systemd sockets
 libc = ctypes.CDLL(None, use_errno=True)
-run_path = f"/run/user/{uid}"
-res = libc.umount(run_path.encode('utf-8'))
+res = libc.umount(b"/run/user")
 err = ctypes.get_errno()
 
 print(f'NON_ROOT_UID={uid}')
 print(f'UMOUNT_RES={res},ERRNO={err}')
+print(f'USER_DIR_VISIBLE={os.path.exists(f"/run/user/{uid}")}')
 """
     res = runner.run_task_command(
         task_id=test_workspace.task_id,
@@ -808,4 +814,5 @@ print(f'UMOUNT_RES={res},ERRNO={err}')
     assert res.returncode == 0, f"Immutability test failed: {res.stderr}"
     assert f"NON_ROOT_UID={os.getuid()}" in res.stdout  # host uid mapped 1:1, not root
     assert "UMOUNT_RES=-1,ERRNO=1" in res.stdout  # ERRNO 1 = EPERM
+    assert "USER_DIR_VISIBLE=False" in res.stdout
 
