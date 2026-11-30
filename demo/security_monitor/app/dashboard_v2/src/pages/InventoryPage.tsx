@@ -15,6 +15,9 @@ import { getTone } from '../logic/tones';
 import { PageHeader } from '../components/ui/PageHeader';
 import { StatusPill } from '../components/ui/StatusPill';
 import { Button } from '../components/ui/Button';
+import { useAuth } from '../context/AuthContext';
+import { McpDefinitionDiffView } from '../components/mcp/McpCallRows';
+import { McpApprovedTool } from '../types';
 
 export const RISK_LABELS: Record<Risk, { label: string }> = {
   high: { label: 'High risk' },
@@ -346,7 +349,120 @@ export const OutsideAgentCard: React.FC<{ item: AgentInventoryItem }> = ({ item 
   );
 };
 
+/** An admin-registered MCP server (MCP-1): status, approved tools and their pinned hashes. */
+export const McpServerCard: React.FC<{
+  item: AgentInventoryItem;
+  canApprove: boolean;
+  onReapprove?: (serverId: string, tool: McpApprovedTool) => Promise<void>;
+}> = ({ item, canApprove, onReapprove }) => {
+  const meta = item.metadata || {};
+  const tools: McpApprovedTool[] = Array.isArray(meta.approved_tools) ? meta.approved_tools : [];
+  const status = String(item.status || '').toLowerCase();
+  const tone = status === 'approved' ? 'ok' : status === 'discovered' ? 'wait' : 'bad';
+  const serverId: string = meta.server_id || item.agent_id;
+  const [busy, setBusy] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const where = meta.transport === 'stdio' ? 'local (stdio), runs confined' : meta.url || meta.transport;
+
+  return (
+    <li
+      className="card p-5 rounded-xl border border-line bg-surface-1 flex flex-col gap-3 min-w-0"
+      data-mcp-server-card={serverId}
+      data-mcp-status={status}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[16px] font-semibold text-fg [overflow-wrap:anywhere] min-w-0">{item.name || serverId}</span>
+            <span
+              className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold text-info border border-line bg-surface-2"
+              data-badge="mcp-server"
+            >
+              MCP server
+            </span>
+          </div>
+          <span className="font-mono text-[12px] text-fg-3 [overflow-wrap:anywhere]">{serverId}</span>
+        </div>
+        <StatusPill tone={tone} label={status} />
+      </div>
+      <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] flex flex-col gap-1" data-mcp-status-detail>
+        <span className="text-fg-3">Status</span>
+        <span className={`[overflow-wrap:anywhere] ${tone === 'ok' ? 'text-ok' : tone === 'bad' ? 'text-bad' : 'text-fg-2'}`}>
+          {meta.status_label || item.governance_state || status}
+        </span>
+        <span className="text-fg-3 [overflow-wrap:anywhere]">
+          Reached: <span className="font-mono text-fg-2">{where}</span>
+        </span>
+      </div>
+      <div className="flex flex-col gap-2" data-mcp-tools>
+        <span className="text-[12px] text-fg-3 font-medium">Approved tools</span>
+        {tools.length === 0 ? (
+          <span className="text-[12px] font-mono text-fg-3">none</span>
+        ) : (
+          <ul className="list-none m-0 p-0 flex flex-col gap-2">
+            {tools.map(t => (
+              <li
+                key={t.name}
+                className="rounded-lg border border-line bg-surface-2 px-3 py-2 flex flex-col gap-1.5 min-w-0"
+                data-mcp-tool-row={t.tool_ref}
+                data-mcp-tool-status={t.status}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono text-[12px] text-fg [overflow-wrap:anywhere]">{t.tool_ref}</span>
+                  <StatusPill tone={t.status === 'approved' ? 'ok' : 'bad'} label={t.status} />
+                </div>
+                <span className="text-[11px] text-fg-3 [overflow-wrap:anywhere]">
+                  Pinned hash: <span className="font-mono text-fg-2" data-mcp-hash>{t.definition_hash}</span>
+                </span>
+                <span className="text-[11px] text-fg-3">
+                  Sends data out: {t.sends_out ? 'yes' : 'no'} · Highest label: {t.max_label}
+                  {t.path_args.length > 0 ? ` · Path arguments: ${t.path_args.join(', ')}` : ''}
+                </span>
+                {t.status === 'changed' && (
+                  <div className="flex flex-col gap-2" data-mcp-changed>
+                    <span className="text-[12px] text-bad font-medium">tool definition changed since approval</span>
+                    {t.changed_diff && t.changed_diff.length > 0 && <McpDefinitionDiffView diff={t.changed_diff} />}
+                    {canApprove && onReapprove && (
+                      <div>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          id={`mcp-reapprove-${serverId}-${t.name}`}
+                          disabled={busy === t.name}
+                          onClick={async () => {
+                            setBusy(t.name);
+                            setMsg(null);
+                            try {
+                              await onReapprove(serverId, t);
+                            } catch (err: any) {
+                              setMsg(err?.message || 'Re-approve failed.');
+                            } finally {
+                              setBusy(null);
+                            }
+                          }}
+                        >
+                          Re-approve
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {msg && (
+          <span role="alert" className="text-[12px] text-bad">
+            {msg}
+          </span>
+        )}
+      </div>
+    </li>
+  );
+};
+
 export const InventoryPage: React.FC = () => {
+  const { role } = useAuth();
   const [activeTab, setActiveTab] = useState<'inventory' | 'discovered'>('inventory');
 
   // Inventory tab state
@@ -489,9 +605,17 @@ export const InventoryPage: React.FC = () => {
       item.metadata?.kind === 'outside_a2a' ||
       item.classification === 'OUTSIDE_A2A'
   );
+  const mcpServers = inventory.filter(item => item.kind === 'mcp_server' || item.classification === 'MCP_SERVER');
+  const reapprove = async (serverId: string, t: McpApprovedTool) => {
+    await api.approveMcpTools(serverId, [
+      { name: t.name, sends_out: t.sends_out, path_args: t.path_args, max_label: t.max_label },
+    ]);
+    loadInventory();
+  };
   const a2aAgents = inventory.filter(
     item =>
       item.kind !== 'outside_a2a' &&
+      item.kind !== 'mcp_server' &&
       item.metadata?.kind !== 'outside_a2a' &&
       item.classification !== 'OUTSIDE_A2A' &&
       (item.classification === 'DISCOVERED_A2A' || item.metadata?.a2a_card)
@@ -629,6 +753,22 @@ export const InventoryPage: React.FC = () => {
                 <ul id="outside-agents-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {outsideAgents.map(a => (
                     <OutsideAgentCard key={a.agent_id} item={a} />
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {mcpServers.length > 0 && (
+              <section className="flex flex-col gap-3" id="mcp-servers-section">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="m-0 text-[18px] sm:text-[20px] font-semibold text-fg">MCP servers</h2>
+                  <span className="text-[13px] text-fg-3">
+                    Tool servers an admin registered. The model sees only the approved, pinned tool definitions.
+                  </span>
+                </div>
+                <ul id="mcp-servers-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {mcpServers.map(m => (
+                    <McpServerCard key={m.agent_id} item={m} canApprove={role === 'admin'} onReapprove={reapprove} />
                   ))}
                 </ul>
               </section>

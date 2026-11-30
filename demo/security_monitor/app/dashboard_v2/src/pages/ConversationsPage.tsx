@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { McpCallRows } from '../components/mcp/McpCallRows';
 import {
   A2AAgent,
   A2AJobResponse,
@@ -410,6 +411,21 @@ export const ConversationsPage: React.FC = () => {
             );
           })}
         </div>
+      )}
+
+      {(job?.mcp_calls?.length || 0) > 0 && (
+        <details
+          id="job-mcp-calls"
+          className="px-4 sm:px-6 py-2.5 border-b border-line bg-surface-2 shrink-0"
+          open
+        >
+          <summary className="cursor-pointer text-[13px] font-semibold text-fg min-h-[32px] flex items-center">
+            MCP tool calls ({job!.mcp_calls!.length})
+          </summary>
+          <div className="mt-2 max-h-[38vh] overflow-y-auto">
+            <McpCallRows rows={job!.mcp_calls!} id="job-mcp-call-list" />
+          </div>
+        </details>
       )}
 
       {stopMessage && (

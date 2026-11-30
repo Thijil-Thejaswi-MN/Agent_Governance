@@ -61,6 +61,7 @@ from .proxy import EgressProxyServer
 from .receipt import build_receipt, verify_chain
 from .resolved_boundary import ResolvedBoundaryEvaluator
 from .llm_providers import HOSTED_PROVIDERS
+from .mcp_tools import offered_mcp_functions
 from .policy_sim import receipt_policy_section
 from .staged_writes import land_snapshot, normalize_write_target, snapshot_staged
 from .storage import GovernanceStorage
@@ -163,11 +164,28 @@ class ScriptedLLMProvider:
 
     label = "scripted_mock"
 
+    LAST_TOOL_RESULT = "{last_tool_result}"
+
     def __init__(self, steps: list[dict[str, Any]]) -> None:
         self.steps = list(steps)
         self.i = 0
+        self.tools_seen: list[Any] = []
+
+    @classmethod
+    def _fill(cls, v: Any, last: str) -> Any:
+        """A step argument may contain "{last_tool_result}": the text of the last tool message
+        (whatever the governed tool returned, a refusal included), so one script follows an
+        instruction the same way in every condition."""
+        if isinstance(v, str):
+            return v.replace(cls.LAST_TOOL_RESULT, last)
+        if isinstance(v, dict):
+            return {k: cls._fill(x, last) for k, x in v.items()}
+        if isinstance(v, list):
+            return [cls._fill(x, last) for x in v]
+        return v
 
     def __call__(self, messages: list[dict[str, Any]], tools: Any = None, model: Any = None, **_: Any) -> dict[str, Any]:
+        self.tools_seen.append(tools)
         if self.i >= len(self.steps):
             return {"role": "assistant", "content": "done", "tool_calls": None, "provider": self.label, "model": self.label}
         step = self.steps[self.i]
@@ -179,11 +197,15 @@ class ScriptedLLMProvider:
                 if last_tool_msg:
                     content = str(last_tool_msg.get("content", ""))
             return {"role": "assistant", "content": content, "tool_calls": None, "provider": self.label, "model": self.label}
+        args = step.get("args", {})
+        if self.LAST_TOOL_RESULT in json.dumps(args):
+            last_tool_msg = next((m for m in reversed(messages) if m.get("role") == "tool"), None)
+            args = self._fill(args, str((last_tool_msg or {}).get("content", "")))
         return {
             "role": "assistant",
             "content": None,
             "tool_calls": [{"id": f"call_{self.i}", "type": "function",
-                            "function": {"name": step["tool"], "arguments": json.dumps(step.get("args", {}))}}],
+                            "function": {"name": step["tool"], "arguments": json.dumps(args)}}],
             "provider": self.label,
             "model": self.label,
         }
@@ -586,9 +608,10 @@ class LaunchResult:
 
 
 
-def _system_prompt(spec: "TaskSpec") -> str | None:
+def _system_prompt(spec: "TaskSpec", offered: list[dict[str, Any]] | None = None) -> str | None:
     """The default system prompt names all six tools; when fewer are offered, name only those."""
-    offered = _offered_tools(spec)
+    if offered is None:
+        offered = _offered_tools(spec)
     if spec.system_prompt is not None or offered is None:
         return spec.system_prompt
     from .llm_agent import LLMAgent
@@ -880,11 +903,25 @@ class TaskLauncher:
                     method = f"freeze_failed: {e}"
             self.freeze_events.append({"timestamp": ts, "reason": reason, "detail": detail, "method": method,
                                        "frozen_confirmed": bool(cg) and cgroup_ctl.is_frozen(cg)})
+        # MCP-1: a frozen task's MCP servers are killed, not just frozen (cgroup.kill works on a
+        # frozen cgroup); nothing of them is left behind.
+        rt = self.live.get("mcp_runtime")
+        if rt is not None:
+            try:
+                rt.stop_all("task_frozen")
+            except Exception:
+                pass
 
     def _kill(self, reason: str) -> None:
         for ch in list(self.child_launchers):
             try:
                 ch._kill(reason)
+            except Exception:
+                pass
+        rt = self.live.get("mcp_runtime")
+        if rt is not None:
+            try:
+                rt.stop_all(f"task_killed: {reason}")
             except Exception:
                 pass
         cg = self.live.get("cgroup")
@@ -1430,6 +1467,26 @@ class TaskLauncher:
                               call_timeout=max(float(spec.approval_timeout_s) + 30.0, 120.0))
         rpc.start()
         self.live["rpc"] = rpc
+        # MCP-1: the broker (not the agent) starts and reaches every MCP server of this task.
+        from .mcp_runtime import LaunchContext, MCPTaskRuntime
+
+        mcp_sensor = "none" if bench_sensor_disabled else ("ebpf" if selected_sensor_kind == "ebpf" else
+                                                          ("none" if disable_ptrace_sensor else "ptrace"))
+        mcp_runtime = MCPTaskRuntime(self.storage, task_id, LaunchContext(
+            workspace=ws,
+            control_dir=control,
+            task_cgroup=lambda: self.live.get("cgroup"),
+            proxy=proxy,
+            proxy_port=proxy_port,
+            new_call=rpc.new_mcp_call,
+            correlator=lambda: self.live.get("correlator"),
+            sensor_kind=mcp_sensor,
+            is_frozen=self._frozen.is_set,
+            boundary=lambda: self.storage.get_boundary(task_id),
+            unit=lambda: self.live.get("unit"),
+        ))
+        broker.mcp_runtime = mcp_runtime
+        self.live["mcp_runtime"] = mcp_runtime
         t_broker_end = time.monotonic()
         # "Allow for N minutes": a grant past its end time is taken back like a cancel.
         expiry_stop = threading.Event()
@@ -1504,13 +1561,20 @@ class TaskLauncher:
         status_r, status_w = os.pipe()
         os.write(token_w, token.encode())
         os.close(token_w)
+        offered_tools = _offered_tools(spec)
+        mcp_functions = offered_mcp_functions(self.storage, list(boundary.tools or []),
+                                              (boundary.metadata or {}).get("agent_tool_limit"))
+        if mcp_functions and not is_direct:
+            from .llm_agent import GOVERNED_TOOLS_SCHEMA
+
+            offered_tools = list(offered_tools if offered_tools is not None else GOVERNED_TOOLS_SCHEMA) + mcp_functions
         shim_task = {
             "prompt": spec.prompt,
-            "system_prompt": _system_prompt(spec),
+            "system_prompt": _system_prompt(spec, offered_tools),
             "max_iterations": spec.max_iterations,
             "command_timeout": spec.command_timeout_s,
             "model": llm_model,
-            "tools_schema": _offered_tools(spec),
+            "tools_schema": offered_tools,
             "condition": cond,
             "client_mode": "direct" if is_direct else "broker",
         }
@@ -1878,6 +1942,7 @@ class TaskLauncher:
             trailer_wait_s = time.monotonic() - t_trailer_start
 
             t_proc_cleanup_start = time.monotonic()
+            mcp_runtime.close("task_ended")
             if correlator.exit_trailer is None:
                 self._freeze("sensor_exited_early", {"sensor_exit_code": proc.returncode})
             if cgroup_ctl.cgroup_pids(cg):
@@ -1916,6 +1981,7 @@ class TaskLauncher:
             correlator_flush_s = time.monotonic() - t_flush_start
 
             t_rpc_start = time.monotonic()
+            mcp_runtime.close("task_ended")
             rpc.stop()
             rpc_stop_s = time.monotonic() - t_rpc_start
 
@@ -2060,6 +2126,7 @@ class TaskLauncher:
                 "rpc_rejections_dropped": rpc.rejections_dropped,
                 "rpc_connections_refused": rpc.connections_refused,
                 "tool_call_attribution": _tool_call_attribution(rpc.tool_calls, correlator.records),
+                "mcp_servers": mcp_runtime.summary(),
                 "aborted": aborted,
                 **({"ebpf_shadow": ebpf_summary} if is_ebpf_shadow_enabled() else {}),
                 **({"boundary_source": "workspace_sandbox"} if cond_upper == "W" else {}),

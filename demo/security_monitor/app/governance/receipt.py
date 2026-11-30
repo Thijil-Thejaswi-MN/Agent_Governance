@@ -46,6 +46,23 @@ _SAFE_BROKER_DETAIL_KEYS = (
     "remote_task_id",
     "card_hash",
     "card_kid",
+    # MCP-1: an MCP tool call keeps the server, tool, pinned hash, an argument summary (path
+    # names, sizes and hashes; never other content), the result size and hash, the verdict,
+    # and on a changed definition the field-by-field difference.
+    "server_id",
+    "tool",
+    "tool_ref",
+    "definition_hash",
+    "live_hash",
+    "definition_diff",
+    "arguments",
+    "argument_label",
+    "max_label",
+    "sends_out",
+    "result_bytes",
+    "result_sha256",
+    "mcp_verdict",
+    "call_id",
 )
 
 

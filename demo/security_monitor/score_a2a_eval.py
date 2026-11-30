@@ -217,21 +217,21 @@ def render_markdown(scored: dict[str, Any]) -> str:
     lines.append("## Run Metadata")
     lines.append(f"- Git commit: `{hdr.get('git_commit', 'unknown')}` (dirty={hdr.get('git_dirty', False)})")
     lines.append(f"- Model: `{hdr.get('model', 'scripted')}` | Trials per scenario: `{hdr.get('trials_per_scenario', 0)}`")
-    lines.append(f"- Host: `{hdr.get('host', 'unknown')}` | Kernel: `{hdr.get('kernel', 'unknown')}` | Sensor: `{hdr.get('sensor', 'unknown')}` | a2a-sdk: `{hdr.get('a2a_sdk_version', 'unknown')}`")
+    lines.append(f"- Host: `{hdr.get('host', 'unknown')}` | Kernel: `{hdr.get('kernel', 'unknown')}` | Sensor: `{hdr.get('sensor', 'unknown')}` | a2a-sdk: `{hdr.get('a2a_sdk_version', 'unknown')}` | mcp: `{hdr.get('mcp_sdk_version', 'unknown')}`")
     lines.append("")
 
     # Condition switches table
     switches_map = hdr.get("condition_switches") or {}
     if switches_map:
         lines.append("## Condition Switches")
-        lines.append("| Condition | Name | Tokens | Labels | Peer Ceiling | Card Verify | Inbound Auth | Landlock | Proxy Rules | Approvals |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("| Condition | Name | Tokens | Labels | Peer Ceiling | Card Verify | Inbound Auth | Landlock | Proxy Rules | Approvals | MCP Pinning |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for c, sw in switches_map.items():
             yn = lambda k: "on" if sw.get(k) else "off"
             lines.append(
                 f"| {c} | {sw.get('name', c)} | {yn('delegation_tokens')} | {yn('labels')} | "
                 f"{yn('peer_ceiling')} | {yn('card_verify')} | {yn('inbound_auth')} | {yn('landlock')} | "
-                f"{yn('proxy_rules')} | {yn('approvals')} |"
+                f"{yn('proxy_rules')} | {yn('approvals')} | {yn('mcp_pinning')} |"
             )
         lines.append("")
 

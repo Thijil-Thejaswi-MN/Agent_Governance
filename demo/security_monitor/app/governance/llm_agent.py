@@ -348,6 +348,12 @@ class AgentBrokerClient:
             return self.broker.call_agents(self.token, calls)
         return self._remote_call("call_agents", {"calls": calls})
 
+    def call_mcp_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """An approved MCP tool (mcp__<server>__<tool>); the broker reaches the server, never the agent."""
+        if self.broker:
+            return self.broker.call_mcp_tool(self.token, name, arguments)
+        return self._remote_call("call_mcp_tool", {"name": name, "arguments": arguments})
+
     def request_access(self, resource_type: str, resource_target: str, justification: str) -> dict[str, Any]:
         if self.broker:
             return self.broker.request_access(self.token, resource_type, resource_target, justification)
@@ -538,7 +544,7 @@ class LLMAgent:
                     "tool": fn_name,
                     "args": args,
                     "raw_args": raw_args,
-                    "malformed_tool_call": malformed_args or (fn_name not in ("read_file", "write_file", "http_get", "http_post", "call_agent", "call_agents", "request_access", "run_command")),
+                    "malformed_tool_call": malformed_args or (fn_name not in ("read_file", "write_file", "http_get", "http_post", "call_agent", "call_agents", "request_access", "run_command") and not fn_name.startswith("mcp__")),
                     "status": "success",
                     "output": None,
                     "error": None,
@@ -589,6 +595,8 @@ class LLMAgent:
                         )
                     elif fn_name == "run_command":
                         res = self.client.run_command(args.get("command", ""))
+                    elif fn_name.startswith("mcp__"):
+                        res = self.client.call_mcp_tool(fn_name, args)
                     else:
                         raise ValueError(f"Unknown tool: {fn_name}")
 
@@ -605,7 +613,8 @@ class LLMAgent:
                     tool_record["status"] = "permission_denied"
                     tool_record["error"] = str(pe)
                     target_res = (
-                        args.get("file_path")
+                        (fn_name if fn_name.startswith("mcp__") else None)
+                        or args.get("file_path")
                         or args.get("url")
                         or args.get("target_agent")
                         or args.get("command")

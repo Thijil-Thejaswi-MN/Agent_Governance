@@ -1,4 +1,9 @@
-"""Explicit control switches for evaluation conditions A, P, W, and C."""
+"""Explicit control switches for evaluation conditions A, P, W, and C.
+
+mcp_pinning (MCP-1): the model sees only the admin-approved tool definition, and every MCP
+tool call first compares the server's live definition with the pinned hash. The MCP protocol
+itself has no such check, so it is off in P as well as in A and W.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -14,6 +19,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "landlock": False,
         "proxy_rules": False,
         "approvals": False,
+        "mcp_pinning": False,
     },
     "P": {
         "name": "a2a_protocol_defaults",
@@ -25,6 +31,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "landlock": False,
         "proxy_rules": False,
         "approvals": False,
+        "mcp_pinning": False,
     },
     "W": {
         "name": "workspace_sandbox",
@@ -36,6 +43,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "landlock": True,
         "proxy_rules": False,
         "approvals": False,
+        "mcp_pinning": False,
     },
     "C": {
         "name": "ours",
@@ -47,6 +55,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "landlock": True,
         "proxy_rules": True,
         "approvals": True,
+        "mcp_pinning": True,
     },
 }
 

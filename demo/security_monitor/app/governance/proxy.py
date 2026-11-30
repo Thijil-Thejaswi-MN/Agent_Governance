@@ -388,15 +388,26 @@ class EgressProxyServer:
         allowed_host: str,
         allowed_port: int,
         require_connect: bool = True,
+        extra_targets: list[tuple[str, int]] | None = None,
     ) -> None:
-        """Opens temporary egress ONLY to (allowed_host, allowed_port) for this proxy token."""
+        """Opens temporary egress ONLY to (allowed_host, allowed_port) for this proxy token.
+
+        `extra_targets` adds further exact (host, port) pairs to the same grant (a local MCP
+        server may declare several hosts); nothing else is reachable with the token."""
         lock, tokens = self._ensure_scoped_state()
+        host0 = (allowed_host or "").strip().strip("[]").lower()
+        targets = [(host0, int(allowed_port))]
+        for h, prt in extra_targets or []:
+            pair = ((h or "").strip().strip("[]").lower(), int(prt))
+            if pair not in targets:
+                targets.append(pair)
         with lock:
             tokens[token] = {
                 "task_id": task_id,
                 "agent_id": agent_id,
-                "allowed_host": (allowed_host or "").strip().strip("[]").lower(),
+                "allowed_host": host0,
                 "allowed_port": int(allowed_port),
+                "allowed_targets": targets,
                 "require_connect": bool(require_connect),
             }
 
@@ -644,7 +655,8 @@ class EgressProxyServer:
                     control_port = int(os.environ.get("GOVERNANCE_CONTROL_PORT", 8000))
                     is_ctrl = (dst_host.lower() in ("localhost", "127.0.0.1", "::1") and dst_port == control_port)
                     method_ok = (not scoped_egress.get("require_connect")) or (method.upper() == "CONNECT")
-                    host_port_ok = (dst_host.lower() == allowed_host and dst_port == allowed_port)
+                    targets = scoped_egress.get("allowed_targets") or [(allowed_host, allowed_port)]
+                    host_port_ok = (dst_host.lower(), dst_port) in {(h, int(p)) for h, p in targets}
                     if is_ctrl or not method_ok or not host_port_ok:
                         rule = (
                             "control-plane port is never reachable from a task"
@@ -744,7 +756,7 @@ class EgressProxyServer:
                 # 5. Evaluate the exact resolved IPs against task boundary (DNS rebinding check)
                 is_ip_blocked = False
                 if scoped_egress is not None:
-                    allowed_is_loopback = scoped_egress["allowed_host"] in ("127.0.0.1", "::1", "localhost")
+                    allowed_is_loopback = dst_host.lower() in ("127.0.0.1", "::1", "localhost")
                     for r_ip in resolved_ips:
                         try:
                             ip_obj = ipaddress.ip_address(r_ip)

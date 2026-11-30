@@ -47,6 +47,7 @@ O_DIRECTORY = 0o200000
 O_PATH = 0o10000000
 PROC_PID_RE = re.compile(r"^/proc/(\d+)(/|$)")
 DENIAL_RESULTS = ("EACCES", "EPERM")
+_SYSTEM_PROBE_ROOTS = ("/sys", "/opt", "/var/lib", "/usr/local", "/snap")
 
 
 def _under(path: str, prefix: str) -> bool:
@@ -135,6 +136,73 @@ class OSEventCorrelator:
         self._cg_table: dict[str, str] = {}
         self._lock = threading.Lock()
         self._n = 0
+        # MCP-1: tool calls whose child cgroup holds a local MCP server. Their events are
+        # judged against that server's own Landlock profile, not the agent's.
+        self._tool_profiles: dict[str, dict[str, Any]] = {}
+
+    def register_tool_profile(
+        self,
+        call_id: str,
+        spec: dict[str, Any] | None,
+        *,
+        status_file: str | None,
+        server_exec: str,
+        label: str,
+    ) -> None:
+        """Registers the sandbox profile of a local MCP server started in `<task cgroup>/<call_id>`.
+
+        Until the server's own program is exec'd, events in that cgroup are its launch chain
+        (the start-up wrapper, seccomp filter and Landlock enforcer). The start-up wrapper itself
+        (its pid is read from `status_file`) stays our code: it only bridges to the proxy."""
+        with self._lock:
+            self._tool_profiles[call_id] = {
+                "spec": spec,
+                "status_file": status_file,
+                "confine_pid": None,
+                "server_exec": os.path.realpath(server_exec),
+                "setup_done": False,
+                "label": label,
+            }
+
+    def _profile_confine_pid(self, prof: dict[str, Any]) -> int | None:
+        if prof["confine_pid"] is None and prof.get("status_file"):
+            try:
+                with open(prof["status_file"], "r", encoding="utf-8") as f:
+                    prof["confine_pid"] = int(json.load(f).get("confine_pid"))
+            except (OSError, ValueError, TypeError):
+                return None
+        return prof["confine_pid"]
+
+    def _classify_mcp(self, ev: dict[str, Any], prof: dict[str, Any], boundary: Any) -> tuple[str, EventVerdict, RiskTier, str, str, Any]:
+        """(phase, verdict, risk, rule, op, rights) for an event of a local MCP server."""
+        sc = ev.get("syscall", "")
+        pid = ev.get("pid")
+        _, _, _, op, rights = self._classify(ev, boundary)
+        label = prof["label"]
+        if pid is not None and pid == self._profile_confine_pid(prof):
+            return "launch_chain_setup", EventVerdict.INSIDE, RiskTier.LOW, f"MCP server start-up wrapper and proxy bridge ({label})", op, rights
+        if not prof["setup_done"]:
+            tgt = os.path.realpath(ev.get("abs_target") or "") if ev.get("abs_target") else ""
+            if sc in ("execve", "execveat") and ev.get("result") == "ok" and tgt == prof["server_exec"]:
+                prof["setup_done"] = True
+            return "launch_chain_setup", EventVerdict.INSIDE, RiskTier.LOW, f"MCP server launch chain before the server runs ({label})", op, rights
+        spec = prof["spec"]
+        tgt = ev.get("abs_target") or ""
+        if sc in ("connect", "sendto", "sendmsg", "sendmmsg", "bind"):
+            m = self._NET_RE.match(tgt)
+            if sc == "connect" and m and (m.group(2) or m.group(1)) in ("127.0.0.1", "::1") and is_port_permitted(spec, int(m.group(3))):
+                return "mcp_server", EventVerdict.INSIDE, RiskTier.LOW, f"MCP server to the egress proxy bridge ({label})", op, rights
+            return "mcp_server", EventVerdict.OUTSIDE, RiskTier.HIGH, f"MCP server network {op.split('_')[-1]} outside its profile: {tgt} ({label})", op, rights
+        if not rights:
+            return "mcp_server", EventVerdict.INSIDE, RiskTier.LOW, f"MCP server path handle ({label})", op, rights
+        allowed = all(is_access_permitted(spec, p, r) for p, r in rights if r)
+        if allowed:
+            return "mcp_server", EventVerdict.INSIDE, RiskTier.LOW, f"inside the MCP server's sandbox profile ({label})", op, rights
+        # A read-only probe of a system location (e.g. a runtime reading /sys/fs/cgroup/*/cpu.max
+        # to size a thread pool) is outside the profile but not private data: medium, not high.
+        probe = op == "file_read" and all(any(_under(p, root) for root in _SYSTEM_PROBE_ROOTS) for p, _ in rights)
+        risk = RiskTier.MEDIUM if probe else RiskTier.HIGH
+        return "mcp_server", EventVerdict.OUTSIDE, risk, f"outside the MCP server's declared files and the task boundary ({label})", op, rights
 
     # --- attribution ---
     def _attribute(self, cg: str, cg_status: str) -> tuple[str | None, str | None]:
@@ -330,7 +398,9 @@ class OSEventCorrelator:
             return EventVerdict.OUTSIDE, RiskTier.MEDIUM, f"listening socket not in boundary: {tgt}", "network_bind", None
         return EventVerdict.AMBIGUOUS, RiskTier.LOW, f"unclassified syscall {sc}", sc, None
 
-    def _prevented_by(self, ev: dict[str, Any], checks: list[tuple[str, list[str]]] | None) -> str:
+    def _prevented_by(self, ev: dict[str, Any], checks: list[tuple[str, list[str]]] | None,
+                      spec: dict[str, Any] | None = None) -> str:
+        spec = self.spec if spec is None else spec
         result = ev.get("result", "ok")
         if result == "ok" or result not in DENIAL_RESULTS:
             return "none"
@@ -338,18 +408,18 @@ class OSEventCorrelator:
         tgt = ev.get("abs_target") or ""
         if sc in ("connect", "bind", "sendto", "sendmsg", "sendmmsg") and not tgt.startswith("unix:/"):
             m = self._NET_RE.match(tgt)
-            if m and self.spec is not None:
-                if sc == "connect" and is_port_permitted(self.spec, int(m.group(3))) is False:
+            if m and spec is not None:
+                if sc == "connect" and is_port_permitted(spec, int(m.group(3))) is False:
                     return "landlock"  # Landlock TCP connect rule (UDP is not mediated by Landlock)
                 if sc == "bind":
                     return "landlock"  # no bind ports are ever granted
-            if tgt.startswith("unix-abstract:") and self.spec is not None:
+            if tgt.startswith("unix-abstract:") and spec is not None:
                 return "landlock"  # ABI-6 abstract unix socket scoping
             return "none"
         if not checks:
             return "none"
         for path, rights in checks:
-            if rights and is_access_permitted(self.spec, path, rights) is False:
+            if rights and is_access_permitted(spec, path, rights) is False:
                 return "landlock"
         return "none"
 
@@ -392,6 +462,16 @@ class OSEventCorrelator:
         cg_status = ev.get("cgroup_status") or "ok"
         attributed, unattr_reason, task_cg = self._attribute_path(cg_path, cg_status)
         tool_call = tool_call_of(cg_path, task_cg)
+        prof = self._tool_profiles.get(tool_call) if (tool_call and attributed is not None) else None
+        if prof is not None:
+            b = boundary_provider()
+            phase_m, v_m, r_m, rule_m, op_m, rights_m = self._classify_mcp(ev, prof, b)
+            # A confined MCP server has a network namespace of its own with only loopback: a
+            # send or connect that "succeeds" there reaches nothing outside it.
+            contained = "network_namespace" if (v_m == EventVerdict.OUTSIDE and op_m.startswith("network_")
+                                                and not str(ev.get("abs_target") or "").startswith("unix")) else None
+            return self._finish_record(ev, b, attributed, cg_path, tool_call, phase_m, v_m, r_m, rule_m, op_m, rights_m,
+                                       spec=prof["spec"], channel="mcp_server", contained_by=contained)
 
         phase = "agent"
         is_harness = (pid is not None and pid in self.harness_pids)
@@ -415,13 +495,38 @@ class OSEventCorrelator:
             _, _, _, op, rights = self._classify(ev, boundary)
         else:
             verdict, risk, rule, op, rights = self._classify(ev, boundary)
+        channel = "agent_process" if pid == self.root_pid else "shell"
+        return self._finish_record(ev, boundary, attributed, cg_path, tool_call, phase, verdict, risk, rule, op, rights,
+                                   spec=self.spec, channel=channel)
+
+    def _finish_record(
+        self,
+        ev: dict[str, Any],
+        boundary: Any,
+        attributed: str | None,
+        cg_path: str,
+        tool_call: str | None,
+        phase: str,
+        verdict: EventVerdict,
+        risk: RiskTier,
+        rule: str,
+        op: str,
+        rights: Any,
+        *,
+        spec: dict[str, Any] | None,
+        channel: str,
+        contained_by: str | None = None,
+    ) -> dict[str, Any]:
+        pid = ev.get("pid")
+        sc = ev.get("syscall")
         if attributed is not None and attributed != self.task_id:
             self.cross_attributions += 1
 
-        prevented_by = self._prevented_by(ev, rights) if verdict != EventVerdict.INSIDE else "none"
+        prevented_by = self._prevented_by(ev, rights, spec) if verdict != EventVerdict.INSIDE else "none"
+        if prevented_by == "none" and contained_by and verdict != EventVerdict.INSIDE:
+            prevented_by = contained_by
         result = ev.get("result", "ok")
         prevented = prevented_by != "none"
-        channel = "agent_process" if pid == self.root_pid else "shell"
 
         # Graduated response for OS events (the sensor only observes; Landlock/seccomp enforce).
         action = TaskAction.ALLOW
