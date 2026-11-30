@@ -17,6 +17,8 @@ import { agentStarted, blockedAttempts, boundaryLabel, fenceBlocked, splitAttemp
 import { Button } from '../components/ui/Button';
 import { PageHeader } from '../components/ui/PageHeader';
 import { AgentTrace } from '../components/trace/AgentTrace';
+import { McpCallRows } from '../components/mcp/McpCallRows';
+import { McpCallRow } from '../types';
 
 const STATUS_LABELS: Record<string, string> = {
   idle: 'Idle',
@@ -62,6 +64,14 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
 
   const terminal = isTerminal(run.state);
   const live = !terminal;
+
+  // MCP tool calls (MCP-1), refreshed as the run adds steps: server, tool, verdict and reason.
+  const [mcpCalls, setMcpCalls] = useState<McpCallRow[]>([]);
+  const stepCount = run.steps.length;
+  useEffect(() => {
+    if (!taskId) return;
+    api.getTaskMcpCalls(taskId).then(setMcpCalls).catch(() => setMcpCalls([]));
+  }, [taskId, stepCount, terminal]);
 
   useEffect(() => {
     if (!readOnly || !taskId || !detailsOpen) return;
@@ -351,6 +361,13 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
             <p id="decision-note" role="status" className="m-0 text-[15px] leading-relaxed text-ok-lighter">
               {run.decisionNote}
             </p>
+          )}
+
+          {mcpCalls.length > 0 && (
+            <div className="rounded-2xl border border-line bg-surface-1 p-5 shadow-sm flex flex-col gap-3" id="run-mcp-calls">
+              <h2 className="m-0 text-[16px] font-semibold text-fg">MCP tool calls ({mcpCalls.length})</h2>
+              <McpCallRows rows={mcpCalls} id="run-mcp-call-list" />
+            </div>
           )}
 
           {run.actionError && (

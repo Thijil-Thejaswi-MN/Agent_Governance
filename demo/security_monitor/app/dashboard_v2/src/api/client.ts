@@ -183,6 +183,16 @@ export const api = {
   getInventory: () => request<AgentInventoryItem[]>(`${API_BASE}/inventory`),
   getExposedAgents: () => request<import('../types').ExposedAgentRecord[]>(`${API_BASE}/exposed-agents`),
   getOutsideCallers: () => request<import('../types').OutsideCallerRecord[]>(`${API_BASE}/outside-callers`),
+  getTaskMcpCalls: (taskId: string) =>
+    request<import('../types').McpCallRow[]>(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/mcp-calls`),
+  approveMcpTools: (
+    serverId: string,
+    tools: { name: string; sends_out: boolean; path_args: string[]; max_label: string }[],
+  ) =>
+    request<unknown>(`${API_BASE}/mcp-servers/${encodeURIComponent(serverId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ tools }),
+    }),
   getFleetSummary: () => request<FleetSummary>(`${API_BASE}/fleet/summary`),
   getAlerts: () => request<any[]>(`${API_BASE}/alerts`),
   getConfig: () => request<{ system_mode: string; provenance_enabled: boolean }>(`${API_BASE}/config`),

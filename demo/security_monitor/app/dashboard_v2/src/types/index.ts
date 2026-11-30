@@ -657,6 +657,46 @@ export interface A2APendingApproval {
   status: string;
 }
 
+/** One MCP tool call as the broker recorded it (MCP-1). */
+export interface McpDefinitionDiff {
+  field: string;
+  approved: string;
+  live: string;
+}
+
+export interface McpCallRow {
+  event_id: string;
+  timestamp: string;
+  task_id: string;
+  agent_id: string;
+  server_id: string;
+  server_name: string;
+  tool: string | null;
+  tool_ref: string;
+  verdict: 'allowed' | 'refused' | string;
+  reason: string | null;
+  transport?: string | null;
+  definition_hash?: string | null;
+  definition_diff?: McpDefinitionDiff[] | null;
+  call_id?: string | null;
+}
+
+/** An approved tool of an MCP server, as the inventory lists it. */
+export interface McpApprovedTool {
+  name: string;
+  tool_ref: string;
+  function_name: string;
+  definition_hash: string | null;
+  status: 'approved' | 'changed' | string;
+  sends_out: boolean;
+  path_args: string[];
+  max_label: string;
+  approved_at?: string | null;
+  changed_at?: string | null;
+  changed_diff?: McpDefinitionDiff[] | null;
+  live_hash?: string | null;
+}
+
 export interface A2AJobResponse {
   root_task_id: string;
   status: string;
@@ -673,6 +713,7 @@ export interface A2AJobResponse {
   agents: A2AAgent[];
   threads: A2AThread[];
   messages: A2AMessage[];
+  mcp_calls?: McpCallRow[];
   pending_approvals: A2APendingApproval[];
   inbound_a2a?: {
     a2a_task_id: string;
