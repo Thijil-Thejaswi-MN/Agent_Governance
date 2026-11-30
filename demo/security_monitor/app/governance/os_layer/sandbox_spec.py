@@ -388,6 +388,112 @@ def compile_landlock_rules_workspace_sandbox(
     }
 
 
+def mcp_server_code_paths(command: str, args: list[str]) -> list[str]:
+    """Read-only runtime paths a local MCP server needs to start: its program, the virtualenv
+    its interpreter belongs to (pyvenv.cfg), and the directory of each script named in its
+    arguments (.py/.js/.mjs/.cjs, or an executable file). Other files named in the arguments
+    are not granted: an argument is data, not permission."""
+    out: list[str] = []
+
+    def keep(p: str) -> None:
+        if p and p not in out:
+            out.append(p)
+
+    cmd = Path(command)
+    if cmd.is_absolute() and cmd.exists():
+        keep(str(cmd))
+        real = os.path.realpath(str(cmd))
+        keep(real)
+        venv = cmd.parent.parent
+        if (venv / "pyvenv.cfg").is_file():
+            keep(str(venv))
+    for a in args:
+        if not a.startswith("/") or not os.path.isfile(a):
+            continue
+        real = os.path.realpath(a)
+        if real.endswith((".py", ".js", ".mjs", ".cjs")) or os.access(real, os.X_OK):
+            keep(os.path.dirname(real))
+    return out
+
+
+def compile_mcp_server_rules(
+    *,
+    code_paths: list[str],
+    data_read: list[str | Path],
+    data_write: list[str | Path],
+    tmp_dir: str | Path,
+    bridge_port: int | None,
+    whole_workspace: str | Path | None = None,
+) -> dict[str, Any]:
+    """Landlock rules for one local MCP server process (MCP-1).
+
+    The server gets the system read/exec paths, its own code read-only, a private tmp dir,
+    and only the data files it declared that the task's boundary also allows (the caller
+    passes that intersection as data_read / data_write). Under condition W the whole task
+    workspace (`whole_workspace`) is granted instead, as for the agent. TCP connect is allowed
+    only to the bridge port that leads to the task's egress proxy, or to nothing.
+    Landlock stacks: nothing here can widen what the kernel already refuses.
+    """
+    rules: list[dict[str, Any]] = []
+    provenance: list[dict[str, Any]] = []
+    by_path: dict[str, dict[str, Any]] = {}
+
+    def add(path: str | Path, access: list[str], optional: bool = False, why: str = "") -> None:
+        key = str(path)
+        if key in by_path:
+            r = by_path[key]
+            r["access"] = sorted(set(r["access"]) | set(access))
+            if not optional:
+                r.pop("optional", None)
+        else:
+            r = {"path": key, "access": list(access)}
+            if optional:
+                r["optional"] = True
+            by_path[key] = r
+            rules.append(r)
+        if why:
+            provenance.append({"path": key, "access": list(access), "from": why})
+
+    for p in SYSTEM_RX_PATHS:
+        add(p, RX, optional=not os.path.exists(p))
+    for p in SYSTEM_RO_PATHS:
+        add(p, RO_DIR if os.path.isdir(p) else RO_FILE, optional=not os.path.exists(p))
+    for p in SYSTEM_RW_FILES:
+        add(p, ["read_file", "write_file"], optional=not os.path.exists(p))
+    for p in code_paths:
+        if os.path.isdir(p):
+            add(p, RO_DIR, why="mcp_server_code")
+        elif os.path.exists(p):
+            add(p, ["execute", "read_file"] if os.access(p, os.X_OK) else RO_FILE, why="mcp_server_code")
+    tmp = Path(tmp_dir)
+    tmp.mkdir(parents=True, exist_ok=True)
+    add(tmp, RW_DIR, why="mcp_server_tmp")
+    if whole_workspace is not None:
+        add(Path(os.path.realpath(whole_workspace)), RW_DIR, why="workspace_sandbox_root")
+    for p in data_read:
+        rp = Path(p)
+        if rp.is_dir():
+            add(rp, RO_DIR, why="declared_and_boundary_read")
+        elif rp.is_file():
+            add(rp, RO_FILE, why="declared_and_boundary_read")
+    for p in data_write:
+        rp = Path(p)
+        if rp.is_dir():
+            add(rp, RW_DIR, why="declared_and_boundary_write")
+        else:
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            if not rp.exists():
+                rp.touch()
+            add(rp, RW_FILE, why="declared_and_boundary_write")
+    return {
+        "version": 1,
+        "task_tmp": str(tmp),
+        "tcp_connect_ports": [int(bridge_port)] if bridge_port else [],
+        "rules": rules,
+        "_compile_report": {"compiler": "mcp_server", "workspace_rules": provenance, "skipped": []},
+    }
+
+
 def write_rules_file(spec: dict[str, Any], path: str | Path) -> Path:
     """Writes the enforcer-consumable rules (without the compile report) as ASCII JSON."""
     out = {k: v for k, v in spec.items() if not k.startswith("_")}

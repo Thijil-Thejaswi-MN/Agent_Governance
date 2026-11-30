@@ -549,6 +549,67 @@ class AgentInventoryService:
                 },
             )
 
+        # 5. Admin-registered MCP servers (MCP-1): status, approved tools and pinned hashes.
+        from .mcp_tools import function_name, server_status_label, tool_ref
+
+        for ms in (self.storage.list_mcp_servers(include_disabled=True) if hasattr(self.storage, "list_mcp_servers") else []):
+            sid = ms["server_id"]
+            tools = ms.get("approved_tools") or []
+            if ms.get("disabled"):
+                st = "DISABLED"
+            elif any(t.get("status") == "changed" for t in tools):
+                st = "CHANGED"
+            elif ms.get("status") == "refused":
+                st = "REFUSED"
+            else:
+                st = "APPROVED" if tools else "DISCOVERED"
+            inventory[f"mcp:{sid}"] = AgentInventoryItem(
+                agent_id=f"mcp:{sid}",
+                name=ms.get("name") or sid,
+                owner="MCP server",
+                classification="MCP_SERVER",
+                status=st,
+                last_seen_utc=ms.get("discovered_at") or ms.get("updated_at"),
+                description=None,
+                skills=[tool_ref(sid, t["name"]) for t in tools if t.get("status") == "approved"],
+                governance_state=server_status_label(ms),
+                kind="mcp_server",
+                metadata={
+                    "kind": "mcp_server",
+                    "mcp_server": True,
+                    "server_id": sid,
+                    "transport": ms.get("transport"),
+                    "url": ms.get("url"),
+                    "command": ms.get("command"),
+                    "args": list(ms.get("args") or []),
+                    "files_read": list(ms.get("files_read") or []),
+                    "files_write": list(ms.get("files_write") or []),
+                    "hosts": list(ms.get("hosts") or []),
+                    "status": ms.get("status"),
+                    "status_label": server_status_label(ms),
+                    "failure_reason": ms.get("failure_reason"),
+                    "disabled": bool(ms.get("disabled")),
+                    "discovered_tools": [t.get("name") for t in ms.get("discovered_tools") or []],
+                    "approved_tools": [
+                        {
+                            "name": t["name"],
+                            "tool_ref": tool_ref(sid, t["name"]),
+                            "function_name": function_name(sid, t["name"]),
+                            "definition_hash": t.get("definition_hash"),
+                            "status": t.get("status"),
+                            "sends_out": bool(t.get("sends_out")),
+                            "path_args": list(t.get("path_args") or []),
+                            "max_label": t.get("max_label") or "internal",
+                            "approved_at": t.get("approved_at"),
+                            "changed_at": t.get("changed_at"),
+                            "changed_diff": t.get("changed_diff"),
+                            "live_hash": t.get("live_hash"),
+                        }
+                        for t in tools
+                    ],
+                },
+            )
+
         return sorted(list(inventory.values()), key=lambda x: (x.classification != "SHADOW", x.agent_id))
 
     def get_alerts(self) -> list[dict[str, Any]]:

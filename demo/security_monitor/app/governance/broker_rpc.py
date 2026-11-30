@@ -41,6 +41,7 @@ AGENT_ENDPOINTS = (
     "http_post",
     "call_agent",
     "call_agents",
+    "call_mcp_tool",
     "request_access",
     "run_command_check",
     "run_command_begin",
@@ -155,6 +156,7 @@ class BrokerRPCServer:
             "http_post": self._h_http_post,
             "call_agent": self._h_call_agent,
             "call_agents": self._h_call_agents,
+            "call_mcp_tool": self._h_call_mcp_tool,
             "request_access": self._h_request_access,
             "run_command_check": self._h_run_command_check,
             "run_command_begin": self._h_run_command_begin,
@@ -502,6 +504,20 @@ class BrokerRPCServer:
             raise
         self._step("ALLOW", "call_agents allowed", f"Delegation to {len(calls)} peer agents")
         return res
+
+    def _h_call_mcp_tool(self, token: str, p: dict[str, Any]) -> Any:
+        name = _str_param(p, "name", 128)
+        args = p.get("arguments")
+        if args is not None and not isinstance(args, dict):
+            raise ValueError("parameter 'arguments' must be an object")
+        # The broker records the MCP call (and its task step) itself, allowed or refused.
+        return self.broker.call_mcp_tool(token, name, args or {})
+
+    def new_mcp_call(self, label: str) -> dict[str, Any]:
+        """A tool call id (child cgroup name) for a local MCP server the broker starts itself."""
+        call_id = self._new_call(label, tool="mcp_server")
+        with self._lock:
+            return self._pending_calls.pop(call_id)
 
     def _h_request_access(self, token: str, p: dict[str, Any]) -> Any:
         rtype = _str_param(p, "resource_type", 64)
@@ -900,7 +916,7 @@ class BrokerRPCServer:
             raise
 
     # --- prompt-to-task attribution (roadmap item 3) ---
-    def _new_call(self, command: str) -> str:
+    def _new_call(self, command: str, tool: str = "run_command") -> str:
         from .redaction import redact_command
 
         with self._lock:
@@ -908,7 +924,7 @@ class BrokerRPCServer:
             call_id = f"call_{self._call_seq:03d}"
             entry = {
                 "call_id": call_id,
-                "tool": "run_command",
+                "tool": tool,
                 "command": redact_command(command)[:300],
                 "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "started_at": None,

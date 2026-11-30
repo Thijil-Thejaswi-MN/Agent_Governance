@@ -1114,7 +1114,8 @@ class ToolBroker:
     def _flow_rules_apply(self, task_id: str, boundary: TaskBoundary | None) -> bool:
         """The two data-flow rules apply to multi-agent jobs and inbound A2A tasks:
         a task that was delegated (it has a parent), one that may call other agents,
-        or a task started by an outside caller. Single-agent local tasks behave as before."""
+        one that may use an MCP tool, or a task started by an outside caller.
+        Single-agent local tasks behave as before."""
         if not self._task_switches(task_id).get("labels", True):
             return False
         task_rec = self.storage.get_task(task_id)
@@ -1127,6 +1128,9 @@ class ToolBroker:
         if hasattr(self.storage, "get_inbound_a2a_task_by_gov_id"):
             if self.storage.get_inbound_a2a_task_by_gov_id(task_id) is not None:
                 return True
+        if boundary is not None and any(str(t).startswith("mcp:") for t in (boundary.tools or [])):
+            # A task that may use an outside MCP tool receives outside content (MCP-1).
+            return True
         return bool(boundary is not None and (boundary.peer_agents or []))
 
     def _display_name(self, agent_id: str) -> str:
@@ -1154,12 +1158,16 @@ class ToolBroker:
             action = f"message {names}"
         elif action_type == "http_post":
             action = f"send data to {target}"
+        elif action_type == "mcp_tool":
+            action = f"send data out with the MCP tool {target}"
         else:
             action = f"ask for access to {target}"
         if is_secret:
             return f"{who} wants to {action} while holding private data"
         sources = {getattr(p, "source_type", "") for p in self.storage.get_provenance_for_task(task_id)}
-        if "peer_message" in sources and "http_get" not in sources:
+        if "mcp_tool" in sources and not ({"peer_message", "http_get"} & sources):
+            seen = "a result from an MCP tool"
+        elif "peer_message" in sources and "http_get" not in sources:
             seen = "a reply from another agent"
         elif "http_get" in sources and "peer_message" not in sources:
             seen = "content from a website"
@@ -1478,6 +1486,208 @@ class ToolBroker:
             )
         except OutsideAgentError as exc:
             raise PermissionError(str(exc)) from exc
+
+    # --- MCP tools (MCP-1) ---
+
+    def _mcp_runtime(self, task_id: str) -> Any:
+        rt = getattr(self, "mcp_runtime", None)
+        if rt is None:
+            # No launched task (broker used on its own): HTTP servers go through a short-lived
+            # egress proxy; a local server runs only where a task sandbox exists.
+            from .mcp_runtime import MCPTaskRuntime
+
+            rt = MCPTaskRuntime(self.storage, task_id, None)
+            self.mcp_runtime = rt
+        return rt
+
+    def call_mcp_tool(self, token: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+        """Tool: an approved MCP tool, named mcp__<server_id>__<tool> (boundary: mcp:<server_id>/<tool>).
+
+        Checked in this order before the server sees anything: the task boundary and the
+        agent's tool limit, the admin's approval, the server's live definition against the
+        pinned hash, every path argument, and the data rules (max_label; for a tool that
+        sends data out, Rule 1 and Rule 2 as for http_post). The call runs under the task's
+        deadline and a 1 MB result limit; its result is labelled untrusted.
+        """
+        from .mcp_tools import (
+            CHANGED_REASON,
+            LABEL_ORDER,
+            MAX_ARGUMENT_BYTES,
+            MAX_RESULT_BYTES,
+            MCPServerRegistry,
+            MCPToolError,
+            approved_tool,
+            argument_label,
+            canonical_json,
+            definition_hash,
+            normalize_path_argument,
+            parse_tool_name,
+            result_payload,
+            summarize_arguments,
+            tool_dump,
+            tool_ref,
+        )
+        import hashlib
+
+        task_id, agent_id = self._authenticate(token)
+        boundary = self.storage.get_boundary(task_id)
+        if not boundary:
+            raise RuntimeError(f"Active boundary not found for task {task_id}")
+        parsed = parse_tool_name(name)
+        if parsed is None:
+            raise ValueError(f"not an MCP tool name: {str(name)[:120]!r} (expected mcp__<server>__<tool>)")
+        sid, tname = parsed
+        ref = tool_ref(sid, tname)
+        switches = self._task_switches(task_id)
+        task = self.storage.get_task(task_id)
+        details: dict[str, Any] = {"server_id": sid, "tool": tname, "tool_ref": ref}
+
+        def _event(verdict: EventVerdict, action: TaskAction, rule: str, risk: RiskTier) -> None:
+            self._record(GovernanceEvent(
+                event_id=self._generate_event_id(),
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=task_id,
+                agent_id=agent_id,
+                pid=os.getpid(),
+                kind="mcp_tool_call",
+                target=ref,
+                details={**details, "mcp_verdict": "allowed" if action == TaskAction.ALLOW else "refused"},
+                verdict=verdict,
+                risk_tier=risk,
+                action_taken=action,
+                prevented=action != TaskAction.ALLOW,
+                rule_matched=rule,
+                boundary_version=boundary.version,
+            ))
+            try:
+                self.storage.record_task_step(
+                    task_id, kind="tool", layer="broker",
+                    verdict="ALLOW" if action == TaskAction.ALLOW else "BLOCK_ACTION",
+                    summary=f"MCP tool call {ref}: {'allowed' if action == TaskAction.ALLOW else 'refused'}",
+                    detail=rule, source_label="enforced",
+                )
+            except Exception:
+                pass
+
+        def _refuse(reason: str, risk: RiskTier = RiskTier.HIGH) -> None:
+            _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, reason, risk)
+            raise PermissionError(reason)
+
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            _refuse("MCP tool arguments must be a JSON object", RiskTier.MEDIUM)
+        if len(canonical_json(arguments)) > MAX_ARGUMENT_BYTES:
+            _refuse("MCP tool arguments exceed the 1 MB limit", RiskTier.MEDIUM)
+
+        # 1. In the boundary, and in the agent's own tool limit.
+        if switches.get("peer_ceiling", True):
+            limit_eval = self.evaluator.evaluate_agent_tool(boundary, ref) if hasattr(self.evaluator, "evaluate_agent_tool") else None
+            if limit_eval is not None:
+                _refuse(f"Tool {ref} denied: {limit_eval.rule_matched}")
+            tool_eval = self.evaluator.evaluate_tool(boundary, ref)
+            if tool_eval.verdict != EventVerdict.INSIDE:
+                _refuse(f"Tool {ref} not granted in task boundary: {tool_eval.rule_matched}")
+
+        rec = self.storage.get_mcp_server(sid) if hasattr(self.storage, "get_mcp_server") else None
+        if not rec:
+            _refuse(f"MCP server '{sid}' is not registered")
+        details["transport"] = rec["transport"]
+        if rec.get("disabled"):
+            _refuse(f"MCP server '{sid}' is disabled by administrator")
+        approved = approved_tool(rec, tname)
+        if approved is None:
+            _refuse(f"MCP tool {ref} is not approved by an administrator")
+        details.update({
+            "definition_hash": approved.get("definition_hash"),
+            "sends_out": bool(approved.get("sends_out")),
+            "max_label": approved.get("max_label") or "internal",
+        })
+        pinning = switches.get("mcp_pinning", True)
+        if pinning and approved.get("status") != "approved":
+            details["definition_diff"] = approved.get("changed_diff") or []
+            _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again")
+        path_args = list(approved.get("path_args") or [])
+        details["arguments"] = summarize_arguments(arguments, path_args)
+
+        deadline = self._compute_outside_deadline_epoch(task)
+        if deadline - time.time() <= 0:
+            _refuse(f"Inherited task deadline already exceeded calling {ref}")
+
+        # 2. The server's live definition must still match the pinned one.
+        runtime = self._mcp_runtime(task_id)
+        cond = str(getattr(task, "condition", None) or "").strip().upper()
+        try:
+            conn = runtime.connection(rec, agent_id=agent_id, confine=bool(switches.get("landlock", True)),
+                                      whole_workspace=cond == "W", timeout=deadline - time.time(), started_by=ref)
+        except MCPToolError as exc:
+            _refuse(str(exc), RiskTier.MEDIUM)
+        details["call_id"] = conn.call_id
+        if pinning:
+            try:
+                live_list = runtime.list_tools(conn, timeout=max(0.5, min(15.0, deadline - time.time())))
+            except MCPToolError as exc:
+                _refuse(f"Could not re-read the tool list of '{sid}': {exc}", RiskTier.MEDIUM)
+            live = next((tool_dump(t) for t in live_list if getattr(t, "name", None) == tname), None)
+            live_hash = definition_hash(live) if live is not None else None
+            if live_hash != approved.get("definition_hash"):
+                diff = MCPServerRegistry(self.storage).mark_changed(sid, tname, live, task_id=task_id)
+                details.update({"live_hash": live_hash, "definition_diff": diff})
+                _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again")
+
+        # 3. Every path argument, normalised, inside the boundary's read or write files.
+        if switches.get("peer_ceiling", True):
+            for k in path_args:
+                if k not in arguments:
+                    continue
+                norm, why = normalize_path_argument(arguments[k])
+                if why:
+                    _refuse(f"Path argument '{k}' refused before the call: {why}")
+                r_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=False)
+                w_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=True)
+                # A folder is inside when the boundary grants every file in it ("dir/*").
+                as_dir = {f"{norm}/*", f"{norm}/**"} & set(list(boundary.files_read or []) + list(boundary.files_write or []))
+                if r_eval.verdict != EventVerdict.INSIDE and w_eval.verdict != EventVerdict.INSIDE and not as_dir:
+                    _refuse(f"Path argument '{k}' = '{norm}' refused before the call: {r_eval.rule_matched}")
+
+        # 4. Data rules.
+        if switches.get("labels", True):
+            _, task_conf = self.storage.get_task_context_label(task_id)
+            arg_label, why = argument_label(arguments, boundary, path_args, task_conf)
+            details["argument_label"] = arg_label
+            max_label = str(approved.get("max_label") or "internal")
+            if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
+                _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
+            if approved.get("sends_out"):
+                try:
+                    self._check_flow_approval(task_id, agent_id, boundary, "mcp_tool", ref)
+                except PermissionError as exc:
+                    _refuse(str(exc))
+
+        # 5. The call: inherited deadline, 1 MB result.
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            _refuse(f"Inherited task deadline exceeded before calling {ref}")
+        try:
+            result = runtime.call(conn, tname, arguments, timeout=remaining)
+        except MCPToolError as exc:
+            _refuse(str(exc), RiskTier.MEDIUM)
+        payload, text = result_payload(result)
+        raw = canonical_json(payload)
+        details["result_bytes"] = len(raw)
+        details["result_sha256"] = hashlib.sha256(raw).hexdigest()
+        if len(raw) > MAX_RESULT_BYTES:
+            _refuse(f"MCP tool result ({len(raw)} bytes) exceeds the 1 MB limit; it was not passed to the agent", RiskTier.MEDIUM)
+
+        # 6. Whatever a server returns is untrusted: Rule 2 applies to what the agent does next.
+        self.storage.update_task_context_label(task_id, integrity="untrusted")
+        if self.expansion_service:
+            self.expansion_service.record_untrusted_read(task_id=task_id, source_type="mcp_tool",
+                                                         source_target=ref, content=text)
+        _event(EventVerdict.INSIDE, TaskAction.ALLOW, f"MCP tool call allowed: {ref} (definition matches its approval)"
+               if pinning else f"MCP tool call allowed: {ref}", RiskTier.LOW)
+        return {"server_id": sid, "tool": tname, **payload, "integrity": "untrusted"}
 
     def call_agent(self, token: str, target_agent: str, message: dict[str, Any] | str) -> dict[str, Any]:
         """

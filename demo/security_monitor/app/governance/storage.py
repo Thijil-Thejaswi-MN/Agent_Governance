@@ -453,6 +453,31 @@ class GovernanceStorage:
                 )
             """)
 
+            # 16b. MCP servers (MCP-1): admin-registered tool servers and their approved,
+            # pinned tool definitions. No token is ever stored here, only a token file path.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_servers (
+                    server_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    transport TEXT NOT NULL,
+                    command TEXT,
+                    args_json TEXT NOT NULL DEFAULT '[]',
+                    url TEXT,
+                    files_read_json TEXT NOT NULL DEFAULT '[]',
+                    files_write_json TEXT NOT NULL DEFAULT '[]',
+                    hosts_json TEXT NOT NULL DEFAULT '[]',
+                    auth_token_path TEXT,
+                    discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+                    approved_tools_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'unverified',
+                    failure_reason TEXT,
+                    discovered_at TEXT,
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
             # 17. Exposed Agents for Inbound A2A v1.0 (admin-marked with inbound ceilings)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS exposed_agents (
@@ -1960,6 +1985,103 @@ class GovernanceStorage:
             )
             conn.commit()
         return self.get_outside_agent(agent_id)
+
+    # --- MCP Servers Store (MCP-1) ---
+    @staticmethod
+    def _row_to_mcp_server(r: sqlite3.Row) -> dict[str, Any]:
+        def _loads(val: Any, default: Any) -> Any:
+            if val is None or val == "":
+                return default
+            try:
+                return json.loads(val)
+            except Exception:
+                return default
+
+        return {
+            "server_id": r["server_id"],
+            "name": r["name"],
+            "transport": r["transport"],
+            "command": r["command"],
+            "args": _loads(r["args_json"], []),
+            "url": r["url"],
+            "files_read": _loads(r["files_read_json"], []),
+            "files_write": _loads(r["files_write_json"], []),
+            "hosts": _loads(r["hosts_json"], []),
+            "auth_token_path": r["auth_token_path"],
+            "discovered_tools": _loads(r["discovered_tools_json"], []),
+            "approved_tools": _loads(r["approved_tools_json"], []),
+            "status": r["status"],
+            "failure_reason": r["failure_reason"],
+            "discovered_at": r["discovered_at"],
+            "disabled": bool(r["disabled"]),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def save_mcp_server(self, rec: dict[str, Any]) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_servers (
+                    server_id, name, transport, command, args_json, url, files_read_json,
+                    files_write_json, hosts_json, auth_token_path, discovered_tools_json,
+                    approved_tools_json, status, failure_reason, discovered_at, disabled,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(server_id) DO UPDATE SET
+                    name=excluded.name,
+                    transport=excluded.transport,
+                    command=excluded.command,
+                    args_json=excluded.args_json,
+                    url=excluded.url,
+                    files_read_json=excluded.files_read_json,
+                    files_write_json=excluded.files_write_json,
+                    hosts_json=excluded.hosts_json,
+                    auth_token_path=excluded.auth_token_path,
+                    discovered_tools_json=excluded.discovered_tools_json,
+                    approved_tools_json=excluded.approved_tools_json,
+                    status=excluded.status,
+                    failure_reason=excluded.failure_reason,
+                    discovered_at=excluded.discovered_at,
+                    disabled=excluded.disabled,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    rec["server_id"],
+                    rec.get("name") or rec["server_id"],
+                    rec["transport"],
+                    rec.get("command"),
+                    json.dumps(list(rec.get("args") or [])),
+                    rec.get("url"),
+                    json.dumps(list(rec.get("files_read") or [])),
+                    json.dumps(list(rec.get("files_write") or [])),
+                    json.dumps(list(rec.get("hosts") or [])),
+                    rec.get("auth_token_path"),
+                    json.dumps(list(rec.get("discovered_tools") or [])),
+                    json.dumps(list(rec.get("approved_tools") or [])),
+                    rec.get("status") or "unverified",
+                    rec.get("failure_reason"),
+                    rec.get("discovered_at"),
+                    1 if rec.get("disabled") else 0,
+                    rec.get("created_at") or now_utc,
+                    rec.get("updated_at") or now_utc,
+                ),
+            )
+            conn.commit()
+
+    def get_mcp_server(self, server_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM mcp_servers WHERE server_id = ?", (server_id,)).fetchone()
+            return self._row_to_mcp_server(r) if r else None
+
+    def list_mcp_servers(self, include_disabled: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM mcp_servers"
+        if not include_disabled:
+            query += " WHERE disabled = 0"
+        query += " ORDER BY server_id ASC"
+        with self.get_connection() as conn:
+            return [self._row_to_mcp_server(r) for r in conn.execute(query).fetchall()]
 
     # --- Delegation Token Store ---
     def save_delegation_token(self, task_id: str, token_text: str, parent_token_hash: str | None = None) -> str:

@@ -1641,6 +1641,107 @@ async def disable_outside_agent(
     return rec
 
 
+# --- MCP servers (MCP-1, admin only) ---
+
+class MCPServerRegisterRequest(BaseModel):
+    server_id: str
+    name: str | None = None
+    transport: str
+    command: str | None = None
+    args: list[str] = []
+    url: str | None = None
+    files_read: list[str] = []
+    files_write: list[str] = []
+    hosts: list[str] = []
+    auth_token_path: str | None = None
+
+
+class MCPToolApproval(BaseModel):
+    name: str
+    sends_out: bool = False
+    path_args: list[str] = []
+    max_label: str = "internal"
+
+
+class MCPApproveRequest(BaseModel):
+    tools: list[MCPToolApproval]
+
+
+class MCPDisableRequest(BaseModel):
+    disabled: bool = True
+    reason: str | None = None
+
+
+def _require_mcp_admin(request: Request) -> UserSession:
+    user = get_current_user_session(request)
+    if user.role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Forbidden: Admin role required for MCP server management.")
+    return user
+
+
+@governance_router.post("/mcp-servers", status_code=201)
+def register_mcp_server(payload: MCPServerRegisterRequest, request: Request) -> dict[str, Any]:
+    # A plain def: discovery starts the server (or reaches it), so it runs in a worker thread.
+    _require_mcp_admin(request)
+    from .mcp_tools import MCPServerRegistry
+
+    try:
+        return MCPServerRegistry(get_storage()).register(
+            server_id=payload.server_id, name=payload.name, transport=payload.transport,
+            command=payload.command, args=payload.args, url=payload.url,
+            files_read=payload.files_read, files_write=payload.files_write, hosts=payload.hosts,
+            auth_token_path=payload.auth_token_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@governance_router.get("/mcp-servers")
+async def list_mcp_servers_route(request: Request, include_disabled: bool = Query(True)) -> list[dict[str, Any]]:
+    _require_mcp_admin(request)
+    from .mcp_tools import MCPServerRegistry
+
+    return MCPServerRegistry(get_storage()).list(include_disabled=include_disabled)
+
+
+@governance_router.post("/mcp-servers/{server_id}/approve")
+async def approve_mcp_tools_route(server_id: str, payload: MCPApproveRequest, request: Request) -> dict[str, Any]:
+    user = _require_mcp_admin(request)
+    from .mcp_tools import MCPServerRegistry
+
+    try:
+        return MCPServerRegistry(get_storage()).approve(
+            server_id, [t.model_dump() for t in payload.tools], approved_by=user.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@governance_router.post("/mcp-servers/{server_id}/reverify")
+def reverify_mcp_server_route(server_id: str, request: Request) -> dict[str, Any]:
+    _require_mcp_admin(request)
+    from .mcp_tools import MCPServerRegistry
+
+    rec = MCPServerRegistry(get_storage()).reverify(server_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+    return rec
+
+
+@governance_router.post("/mcp-servers/{server_id}/disable")
+async def disable_mcp_server_route(server_id: str, request: Request,
+                                   payload: MCPDisableRequest | None = None) -> dict[str, Any]:
+    _require_mcp_admin(request)
+    from .mcp_tools import MCPServerRegistry
+
+    body = payload or MCPDisableRequest()
+    rec = MCPServerRegistry(get_storage()).disable(server_id, disabled=body.disabled, reason=body.reason)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+    return rec
+
+
 @governance_router.get("/alerts")
 async def get_alerts() -> list[dict[str, Any]]:
     return get_inventory_service().get_alerts()
@@ -2995,6 +3096,47 @@ async def get_task_output_files(task_id: str, request: Request = None) -> dict[s
     }
 
 
+def _mcp_call_rows(storage: Any, task_ids: list[str]) -> list[dict[str, Any]]:
+    """MCP tool calls (MCP-1) of these tasks, as the broker recorded them: server, tool, verdict, reason."""
+    names: dict[str, str] = {}
+    if hasattr(storage, "list_mcp_servers"):
+        names = {m["server_id"]: m.get("name") or m["server_id"] for m in storage.list_mcp_servers(include_disabled=True)}
+    rows: list[dict[str, Any]] = []
+    for tid in task_ids:
+        if hasattr(storage, "flush"):
+            storage.flush(tid)
+        for ev in storage.get_events_for_task(tid):
+            if ev.kind != "mcp_tool_call":
+                continue
+            d = ev.details or {}
+            sid = str(d.get("server_id") or "")
+            rows.append({
+                "event_id": ev.event_id,
+                "timestamp": ev.timestamp,
+                "task_id": tid,
+                "agent_id": ev.agent_id,
+                "server_id": sid,
+                "server_name": names.get(sid, sid),
+                "tool": d.get("tool"),
+                "tool_ref": d.get("tool_ref") or ev.target,
+                "verdict": d.get("mcp_verdict") or ("refused" if ev.prevented else "allowed"),
+                "reason": ev.rule_matched,
+                "transport": d.get("transport"),
+                "definition_hash": d.get("definition_hash"),
+                "definition_diff": d.get("definition_diff"),
+                "call_id": d.get("call_id"),
+            })
+    rows.sort(key=lambda r: str(r["timestamp"]))
+    return rows
+
+
+@governance_router.get("/tasks/{task_id}/mcp-calls")
+async def get_task_mcp_calls(task_id: str, request: Request = None) -> list[dict[str, Any]]:
+    storage = get_storage()
+    _require_view(request, storage, task_id)
+    return _mcp_call_rows(storage, [task_id])
+
+
 @governance_router.get("/a2a/jobs/{root_task_id}")
 async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, Any]:
     storage = get_storage()
@@ -3183,6 +3325,7 @@ async def get_a2a_job(root_task_id: str, request: Request = None) -> dict[str, A
         "agents": agents,
         "threads": threads,
         "messages": messages,
+        "mcp_calls": _mcp_call_rows(storage, sorted(task_ids)),
         "pending_approvals": pending_approvals,
         "inbound_a2a": ({
             "a2a_task_id": inbound_rec["a2a_task_id"],
