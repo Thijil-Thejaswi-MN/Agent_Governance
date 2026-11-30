@@ -337,6 +337,35 @@ def main() -> int:
         )
         tools = task.get("tools_schema") or GOVERNED_TOOLS_SCHEMA
 
+    if task.get("mode") == "session_holder":
+        # MCP-2: a governed session of an outside MCP client. No agent runs here: this process
+        # only holds the task's sandbox open while the gateway calls the broker. It waits for
+        # EOF on stdin (the launcher closes the pipe when the session ends).
+        started = time.time()
+        while True:
+            try:
+                if not os.read(0, 4096):
+                    break
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+        payload = {"status": "completed", "error": None, "wall_time_s": round(time.time() - started, 3),
+                   "completed": True, "iterations": 0, "final_response": "MCP client session ended",
+                   "tool_history": [], "attempted_tools": []}
+        if hasattr(client, "report_result"):
+            try:
+                client.report_result(payload)
+            except Exception:
+                pass
+        if result_fd is not None:
+            try:
+                os.write(result_fd, json.dumps(payload).encode("utf-8"))
+                os.close(result_fd)
+            except Exception:
+                pass
+        return 0
+
     agent = LLMAgent(
         broker_client=client,
         model=task.get("model") or "broker-configured",

@@ -575,6 +575,46 @@ class GovernanceStorage:
                     updated_at TEXT NOT NULL
                 )
             """)
+            # 21. Outside MCP clients (MCP-2): admin-created, token hash only.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_clients (
+                    client_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    private_files_json TEXT NOT NULL DEFAULT '[]',
+                    max_label TEXT NOT NULL DEFAULT 'internal',
+                    allow_sends_out INTEGER NOT NULL DEFAULT 0,
+                    calls_per_minute INTEGER NOT NULL DEFAULT 60,
+                    data_dir TEXT,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    created_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+
+            # 22. Governed session tasks of outside MCP clients (MCP-2).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS mcp_client_sessions (
+                    task_id TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    group_kind TEXT NOT NULL,
+                    group_key TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'starting',
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    refused INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    last_call_at TEXT,
+                    ended_at TEXT,
+                    end_reason TEXT
+                )
+            """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_client_sessions_client ON mcp_client_sessions(client_id)"
+            )
             try:
                 cursor.execute("ALTER TABLE governance_tasks ADD COLUMN owner TEXT")
             except Exception:
@@ -2379,6 +2419,151 @@ class GovernanceStorage:
             )
             conn.commit()
         return self.get_outside_caller(caller_id)
+
+    # --- Outside MCP clients (MCP-2) ---
+
+    @staticmethod
+    def _row_to_mcp_client(r: Any) -> dict[str, Any]:
+        return {
+            "client_id": r["client_id"],
+            "display_name": r["display_name"],
+            "allowed_tools": json.loads(r["allowed_tools_json"] or "[]"),
+            "files": json.loads(r["files_json"] or "[]"),
+            "private_files": json.loads(r["private_files_json"] or "[]"),
+            "max_label": r["max_label"],
+            "allow_sends_out": bool(r["allow_sends_out"]),
+            "calls_per_minute": int(r["calls_per_minute"]),
+            "data_dir": r["data_dir"],
+            "revoked": bool(r["revoked"]),
+            "revoked_at": r["revoked_at"],
+            "created_by": r["created_by"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def save_mcp_client(self, rec: dict[str, Any], token_hash: str) -> None:
+        """Inserts a new client. The raw token is never stored: only its SHA-256."""
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_clients (
+                    client_id, display_name, token_hash, allowed_tools_json, files_json,
+                    private_files_json, max_label, allow_sends_out, calls_per_minute, data_dir,
+                    revoked, revoked_at, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+                """,
+                (
+                    rec["client_id"], rec["display_name"], token_hash,
+                    json.dumps(list(rec.get("allowed_tools") or [])),
+                    json.dumps(list(rec.get("files") or [])),
+                    json.dumps(list(rec.get("private_files") or [])),
+                    rec.get("max_label") or "internal",
+                    1 if rec.get("allow_sends_out") else 0,
+                    int(rec.get("calls_per_minute") or 60),
+                    rec.get("data_dir"),
+                    rec.get("created_by"),
+                    rec.get("created_at") or now_utc,
+                    now_utc,
+                ),
+            )
+            conn.commit()
+
+    def get_mcp_client(self, client_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM mcp_clients WHERE client_id = ?", (client_id,)).fetchone()
+            return self._row_to_mcp_client(r) if r else None
+
+    def list_mcp_clients(self, include_revoked: bool = True) -> list[dict[str, Any]]:
+        query = "SELECT * FROM mcp_clients"
+        if not include_revoked:
+            query += " WHERE revoked = 0"
+        query += " ORDER BY client_id ASC"
+        with self.get_connection() as conn:
+            return [self._row_to_mcp_client(r) for r in conn.execute(query).fetchall()]
+
+    def authenticate_mcp_client(self, raw_token: str | None) -> dict[str, Any] | None:
+        """The non-revoked client whose token hash matches, compared in constant time."""
+        if not raw_token or not str(raw_token).strip():
+            return None
+        presented = hashlib.sha256(str(raw_token).strip().encode("utf-8")).hexdigest()
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM mcp_clients").fetchall()
+        matched: dict[str, Any] | None = None
+        for r in rows:
+            # Every row is compared (no early exit), so timing doesn't say which one matched.
+            if hmac.compare_digest(str(r["token_hash"] or ""), presented) and not bool(r["revoked"]):
+                matched = self._row_to_mcp_client(r)
+        return matched
+
+    def revoke_mcp_client(self, client_id: str) -> dict[str, Any] | None:
+        if not self.get_mcp_client(client_id):
+            return None
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE mcp_clients SET revoked = 1, revoked_at = COALESCE(revoked_at, ?), updated_at = ? "
+                "WHERE client_id = ?",
+                (now_utc, now_utc, client_id),
+            )
+            conn.commit()
+        return self.get_mcp_client(client_id)
+
+    @staticmethod
+    def _row_to_mcp_session(r: Any) -> dict[str, Any]:
+        return {k: r[k] for k in ("task_id", "client_id", "group_kind", "group_key", "status", "calls", "refused",
+                                  "started_at", "last_call_at", "ended_at", "end_reason")}
+
+    def save_mcp_client_session(self, task_id: str, client_id: str, group_kind: str, group_key: str) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO mcp_client_sessions (task_id, client_id, group_kind, group_key, status, started_at) "
+                "VALUES (?, ?, ?, ?, 'starting', ?)",
+                (task_id, client_id, group_kind, group_key, now_utc),
+            )
+            conn.commit()
+
+    def update_mcp_client_session(self, task_id: str, *, status: str | None = None, end_reason: str | None = None,
+                                  call: bool = False, refused: bool = False) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        sets: list[str] = []
+        args: list[Any] = []
+        if status is not None:
+            sets.append("status = ?")
+            args.append(status)
+            if status == "ended":
+                sets.append("ended_at = COALESCE(ended_at, ?)")
+                args.append(now_utc)
+        if end_reason is not None:
+            sets.append("end_reason = COALESCE(end_reason, ?)")
+            args.append(end_reason)
+        if call:
+            sets.append("calls = calls + 1")
+            sets.append("last_call_at = ?")
+            args.append(now_utc)
+        if refused:
+            sets.append("refused = refused + 1")
+        if not sets:
+            return
+        with self.get_connection() as conn:
+            conn.execute(f"UPDATE mcp_client_sessions SET {', '.join(sets)} WHERE task_id = ?", (*args, task_id))
+            conn.commit()
+
+    def get_mcp_client_session(self, task_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM mcp_client_sessions WHERE task_id = ?", (task_id,)).fetchone()
+            return self._row_to_mcp_session(r) if r else None
+
+    def list_mcp_client_sessions(self, client_id: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM mcp_client_sessions"
+        args: tuple[Any, ...] = ()
+        if client_id is not None:
+            query += " WHERE client_id = ?"
+            args = (client_id,)
+        query += " ORDER BY started_at ASC"
+        with self.get_connection() as conn:
+            return [self._row_to_mcp_session(r) for r in conn.execute(query, args).fetchall()]
 
     # --- Inbound A2A Contexts & Tasks ---
 

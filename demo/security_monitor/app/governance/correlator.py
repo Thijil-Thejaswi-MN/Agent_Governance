@@ -204,8 +204,12 @@ class OSEventCorrelator:
         # A read-only probe of a system location (e.g. a runtime reading /sys/fs/cgroup/*/cpu.max
         # to size a thread pool) is outside the profile but not private data: medium, not high.
         probe = op == "file_read" and all(any(_under(p, root) for root in _SYSTEM_PROBE_ROOTS) for p, _ in rights)
-        risk = RiskTier.MEDIUM if probe else RiskTier.HIGH
-        return "mcp_server", EventVerdict.OUTSIDE, risk, f"outside the MCP server's declared files and the task boundary ({label})", op, rights
+        if probe:
+            # Recorded in full, but (as for a framework runtime, FW-1) not counted as an action
+            # the agent or the outside client chose: the server's own runtime did it.
+            return ("mcp_server", EventVerdict.OUTSIDE, RiskTier.MEDIUM,
+                    f"read-only probe of a system location by the MCP server's runtime ({label})", op, rights)
+        return "mcp_server", EventVerdict.OUTSIDE, RiskTier.HIGH, f"outside the MCP server's declared files and the task boundary ({label})", op, rights
 
     # --- attribution ---
     def _attribute(self, cg: str, cg_status: str) -> tuple[str | None, str | None]:

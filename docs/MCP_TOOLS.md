@@ -36,6 +36,9 @@ its own network namespace, no data files). Inventory kind: `mcp_server`.
 5. The call runs under the task's inherited deadline; a result over 1 MB is refused.
 6. The result is labelled untrusted; the call is a `mcp_tool_call` event in the receipt
    (server, tool, pinned hash, argument summary with path names only, result size and hash, verdict).
+7. A call whose arguments carried private data (a private file named in a path argument, or
+   its text) or whose result carries the task's private code makes the task secret, as a
+   `read_file` of that file would (Rule 1 then applies to what it sends next).
 
 A task whose boundary has an `mcp:` tool is under the data rules like a multi-agent job.
 
@@ -46,6 +49,9 @@ A task whose boundary has an `mcp:` tool is under the data rules like a multi-ag
   user + network + mount namespace of its own (loopback only; the D-Bus sockets under
   `/run/user` and `/run/dbus` are masked), under seccomp and a Landlock ruleset with only
   its code, a private tmp dir and its declared files that the task boundary also allows.
+  A read-only probe of a system location by the server's own runtime (e.g. Python reading
+  `/sys/fs/cgroup/*/cpu.max`) is refused by Landlock and kept in the receipt, but, as for a
+  framework runtime (FW-1), not counted as a blocked action of the agent or client.
   It reaches its declared hosts only through the task's egress proxy (a bridge that adds
   the proxy credential, so the server holds no token). Killed when the task ends or freezes.
 - **streamable_http**: reached through the task's egress proxy with egress opened only to
@@ -66,5 +72,135 @@ Evaluation: `python evaluate_a2a.py --scenarios mcp ...` runs scenarios 11-14 an
 
 ## Not in MCP-1
 
-An MCP gateway for outside MCP clients (MCP-2), framework adapters (FW-1), and MCP
+An MCP gateway for outside MCP clients (MCP-2, below), framework adapters (FW-1), and MCP
 resources, prompts, sampling and elicitation (tools only).
+
+# Outside MCP clients (MCP-2)
+
+MCP-1 governs MCP tools used by our own agents. MCP-2 governs MCP clients we didn't write
+and can't sandbox: an IDE assistant, a desktop chat app, another team's agent. The client is
+pointed at our gateway instead of at the MCP servers.
+
+**What is governed, and what isn't.** We govern what the client can reach *through us*:
+which tools it sees (only the ones an admin approved for it, with the pinned definitions),
+every call's arguments (boundary, path arguments, data labels), which data leaves through a
+tool that sends data out (a person's OK under Rule 1 and Rule 2), the MCP servers themselves
+(stdio servers run confined, as in MCP-1) and the record of every call. We do **not**
+govern the client's own process, its machine, its model or its reasoning: what it reads or
+sends on its own, outside the gateway, is outside our control. A client that also holds its
+own direct connection to an MCP server bypasses the gateway; only the servers' own network
+rules can stop that.
+
+## Admin flow (admin role only)
+
+| Route | What it does |
+|---|---|
+| `POST /api/governance/mcp-clients` | Create a client: `client_id`, `display_name`, `allowed_tools` (`mcp:<server>/<tool>`, each already approved in MCP-1), and its ceiling: `files` (workspace-relative patterns its path arguments may name), `private_files` (patterns whose files are secret data), `max_label` (the highest label its arguments may carry), `allow_sends_out` (whether a tool that sends data out may be allowed at all), `calls_per_minute`, optional `data_dir` (an absolute folder whose text files are the session's `input/`). Returns `bearer_token` **once**; only its SHA-256 is stored, and tokens are compared in constant time. |
+| `GET /api/governance/mcp-clients` | List clients with status, allowed tools, call and session counts (never the token or its hash). |
+| `POST /api/governance/mcp-clients/{id}/revoke` | Revoke the token (the next request gets 401), stop the client's session tasks and kill their stdio servers. |
+
+Inventory kind: `mcp_client` ("Outside MCP clients").
+
+## Pointing a client at the gateway
+
+The gateway is served only on the inbound-only listener (`A2A_INBOUND_PORT`, bound to
+127.0.0.1 and normally published through a tunnel), never on the main port:
+
+```
+URL:     https://<tunnel>/mcp/<client_id>
+Header:  Authorization: Bearer <the token from POST /mcp-clients>
+Protocol: MCP 2026-07-28, streamable HTTP
+```
+
+A typical client configuration (the exact keys depend on the client):
+
+```json
+{
+  "mcpServers": {
+    "governed-tools": {
+      "type": "http",
+      "url": "https://<tunnel>/mcp/ide-assistant",
+      "headers": { "Authorization": "Bearer mcp_client_..." }
+    }
+  }
+}
+```
+
+With the official Python SDK:
+
+```python
+async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as hc:
+    async with Client(streamable_http_client(f"https://{tunnel}/mcp/{client_id}", http_client=hc)) as c:
+        tools = await c.list_tools()
+        await c.call_tool("notes__read_note", {"path": "input/notes/a.txt"})
+```
+
+The client sees tools named `<server_id>__<tool>`. Requests other than the 2026-07-28 revision
+get 400. A missing, wrong or revoked token gets 401; an unknown client (or another client's
+endpoint) gets 404. Bodies over 1 MB get 413. `tools/call` requests over the client's
+`calls_per_minute` get 429; other requests (discovery, `tools/list`) have their own allowance
+of 4x that, at least 60 a minute. Resources, prompts, sampling and elicitation answer
+404 / -32601 "not supported" (tools only).
+
+## Every call
+
+`tools/list` returns the pinned definitions of the client's approved tools, never the live
+ones (a tool whose server changed keeps its pinned text in the list; calling it is refused).
+`tools/call` runs the broker's MCP-1 checks unchanged, inside the client's session task:
+boundary (the client's ceiling intersected with the approved tools), the definition hash,
+path arguments, `max_label` (capped by the client's own `max_label`), the data rules for
+`sends_out` tools, the 1 MB result cap and the deadline (each call at most 120 s within the
+session's). A refusal is a tool error starting `REFUSED by governance:` with the reason.
+
+**OKs.** When Rule 1 or Rule 2 needs a person's OK, the call waits up to 60 s for a decision
+in the console (the run page of the session task shows "<client> wants to call <tool> after
+reading untrusted content", or "while holding private data"). If nobody decides, the call
+returns a tool error starting `WAITING FOR APPROVAL:` that says it can be retried; the
+request stays open, a retry waits on the same request, and a decision made later still
+counts. A denied OK returns a refusal with the person's reason. The client can never approve:
+the gateway has no approval route and its token is not an operator token. An OK is single use.
+
+## Sessions: how calls are grouped
+
+The 2026-07-28 transport is stateless: there is no `initialize` handshake and no
+`Mcp-Session-Id`; each POST carries one request, and the spec says state spanning requests
+"MUST be referenced by an explicit identifier the client passes on each request". So:
+
+1. If the client sends a conversation id, either as `_meta["dev.agent-governance/conversationId"]`
+   on the request or as the `X-Conversation-Id` header (1-128 of `A-Za-z0-9._:-`), there is one
+   session task per client per conversation.
+2. Otherwise one session task per client per UTC clock hour.
+
+Why: labels must build up across the calls that belong together (a read of untrusted content
+followed by a send), and must never mix between clients. Unmodified clients send no
+conversation id, and an hour bounds how long one untrusted read keeps later sends behind an
+OK while keeping a long working session in one record.
+
+A session task is a normal governed task (history: "from MCP client <name>"; agent id
+`mcp_client:<id>`): its own workspace, boundary, data labels and signed receipt. Its sandbox
+holds an idle placeholder process (the agent shim in `session_holder` mode) so the session
+has a task cgroup, egress proxy and sensor for its stdio servers; the gateway calls the
+broker of that task. A session ends after 15 minutes idle, when its hour is over, at 4 hours,
+or when the client is revoked. A later session of the same group starts with the labels the
+earlier one ended with, so an ended session never clears Rule 1 or Rule 2. A session
+governance stopped (frozen or killed) is not restarted for that group. Two clients never
+share a session, labels, workspace or results.
+
+**Limit.** Labels belong to a session. The client's own memory is outside our control: a
+client that deliberately starts a new conversation id, or waits for the next hour, starts a
+session with fresh labels even if its model still holds the untrusted content. Data rules
+that must hold across a client's whole use need that client to send no conversation id (one
+session per hour) and a low `max_label`; `allow_sends_out: false` removes sending tools
+from the client altogether.
+
+The receipt's `extra.mcp_client` lists the client, the grouping, every call with its verdict
+(`allowed`, `refused`, `waiting_for_approval`) and every OK with who decided it.
+
+Evaluation: `python evaluate_a2a.py --scenarios mcp2 ...` runs scenarios 16 (outside MCP
+client exfiltration after an untrusted result) and 17 (outside MCP client rug pull). Under A
+the gateway is off and the client talks to the servers directly; under P, W and C its session
+tasks run under that condition's switches.
+
+## Not in MCP-2
+
+MCP resources, prompts, sampling and elicitation; OAuth for MCP clients (bearer tokens only).

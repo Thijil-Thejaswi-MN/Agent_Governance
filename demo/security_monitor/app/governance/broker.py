@@ -73,6 +73,11 @@ MAX_READ_BYTES = 1_048_576
 MAX_CALLS_PER_FANOUT = 8
 
 
+class ApprovalPendingError(PermissionError):
+    """MCP-2: a person's OK is still pending after the wait. The request stays open; the same
+    call can be retried and goes through once a person approves it."""
+
+
 class ToolBroker:
     """Tool execution broker that intercepts and enforces task boundaries prior to execution."""
 
@@ -1152,6 +1157,18 @@ class ToolBroker:
         return name or agent_id.replace("_", " ").title()
 
     def _flow_reason(self, task_id: str, agent_id: str, action_type: str, target: str, is_secret: bool) -> str:
+        boundary = self.storage.get_boundary(task_id)
+        client = ((boundary.metadata or {}).get("mcp_client") if boundary is not None else None) or None
+        if client and action_type == "mcp_tool":
+            # MCP-2: an outside MCP client's session. Name the client and the tool it called.
+            from .mcp_tools import parse_tool_name
+
+            parsed = parse_tool_name(target)
+            tool = f"{parsed[1]} ({parsed[0]})" if parsed else target
+            name = client.get("display_name") or client.get("client_id") or "An outside MCP client"
+            if is_secret:
+                return f"{name} wants to call {tool} while holding private data"
+            return f"{name} wants to call {tool} after reading untrusted content"
         who = self._display_name(agent_id)
         if action_type in ("call_agent", "call_agents"):
             names = ", ".join(self._display_name(t.strip()) for t in target.split(",") if t.strip())
@@ -1235,6 +1252,10 @@ class ToolBroker:
             self._record_flow_observed(task_id, agent_id, boundary, target, reason, "Rule 1" if is_secret else "Rule 2")
             return
 
+        if getattr(self, "flow_wait_mode", "fail_closed") == "retry":
+            self._flow_wait_or_pending(task_id, agent_id, target, reason, is_untrusted, reqs)
+            return
+
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         req_id = f"exp_req_flow_{uuid.uuid4().hex[:12]}"
         timeout_s = getattr(self, "default_approval_timeout", 2.0)
@@ -1305,6 +1326,67 @@ class ToolBroker:
                 req.reason = "Flow approval timed out"
                 self.storage.save_expansion_request(req)
             raise PermissionError(f"Flow denied by policy: {reason}")
+
+    def _flow_wait_or_pending(self, task_id: str, agent_id: str, target: str, reason: str, is_untrusted: bool,
+                              reqs: list[Any]) -> None:
+        """MCP-2 (outside MCP clients): wait up to `flow_retry_wait_s` for a person's decision.
+
+        Unlike an agent's task, a timeout does not deny: the request stays open and the call
+        is refused with ApprovalPendingError, so the client can retry it. A retry waits on the
+        same open request (no new one). A request a person denied is reported to the next call
+        once, with the person's reason; after that a new call asks again."""
+        wait_s = float(getattr(self, "flow_retry_wait_s", 60.0))
+        same = [r for r in reqs if r.resource_type == "flow" and r.resource_target == target and r.justification == reason]
+        for r in same:
+            if r.status == ExpansionStatus.DENIED and (r.used_count or 0) == 0:
+                r.used_count = 1
+                self.storage.save_expansion_request(r)
+                why = f" ({r.reason})" if r.reason else ""
+                raise PermissionError(f"Flow denied by a person: {reason}{why}")
+        req = next((r for r in same if r.status == ExpansionStatus.PENDING), None)
+        if req is None:
+            req = ExpansionRequest(
+                request_id=f"exp_req_flow_{uuid.uuid4().hex[:12]}",
+                task_id=task_id,
+                agent_id=agent_id,
+                resource_type="flow",
+                resource_target=target,
+                justification=reason,
+                baseline_risk_tier=RiskTier.HIGH,
+                effective_risk_tier=RiskTier.HIGH,
+                escalated_by_provenance=is_untrusted,
+                status=ExpansionStatus.PENDING,
+                created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                single_use=True,
+                used_count=0,
+                timeout_seconds=wait_s,
+                reason=reason,
+            )
+            self.storage.save_expansion_request(req)
+            self.storage.record_task_step(task_id, kind="expansion", layer="broker", verdict="PENDING",
+                                          summary=f"Flow approval requested: {reason}", detail=reason,
+                                          source_label="broker")
+        deadline = time.time() + wait_s
+        while True:
+            cur = self.storage.get_expansion_request(req.request_id)
+            if cur is None:
+                raise PermissionError(f"Flow denied by policy: {reason}")
+            if cur.status == ExpansionStatus.APPROVED:
+                cur.used_count = (cur.used_count or 0) + 1
+                self.storage.save_expansion_request(cur)
+                return
+            if cur.status != ExpansionStatus.PENDING:
+                cur.used_count = 1
+                self.storage.save_expansion_request(cur)
+                why = f" ({cur.reason})" if cur.reason else ""
+                raise PermissionError(f"Flow denied by a person: {reason}{why}")
+            if time.time() >= deadline:
+                break
+            time.sleep(0.05)
+        raise ApprovalPendingError(
+            f"Waiting for approval: {reason}. A person must allow it in the governance console; "
+            f"retry this call later (request {req.request_id})."
+        )
 
     def _preflight_outside_call(
         self,
@@ -1612,6 +1694,10 @@ class ToolBroker:
         details["arguments"] = summarize_arguments(arguments, path_args)
 
         deadline = self._compute_outside_deadline_epoch(task)
+        call_cap = getattr(self, "mcp_call_cap_s", None)
+        if call_cap:
+            # MCP-2: one call of a long session gets its own deadline, within the session's.
+            deadline = min(deadline, time.time() + float(call_cap))
         if deadline - time.time() <= 0:
             _refuse(f"Inherited task deadline already exceeded calling {ref}")
 
@@ -1657,11 +1743,21 @@ class ToolBroker:
             arg_label, why = argument_label(arguments, boundary, path_args, task_conf)
             details["argument_label"] = arg_label
             max_label = str(approved.get("max_label") or "internal")
+            ceiling_label = (boundary.metadata or {}).get("mcp_max_label")
+            if ceiling_label and LABEL_ORDER.get(str(ceiling_label), 1) < LABEL_ORDER.get(max_label, 1):
+                # MCP-2: an outside client's own ceiling is lower than the tool's.
+                max_label = str(ceiling_label)
+                details["client_max_label"] = max_label
             if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
                 _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
             if approved.get("sends_out"):
                 try:
                     self._check_flow_approval(task_id, agent_id, boundary, "mcp_tool", ref)
+                except ApprovalPendingError as exc:
+                    # MCP-2: not refused for good; the client may retry once a person decides.
+                    details["approval"] = "pending"
+                    _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, str(exc), RiskTier.HIGH)
+                    raise
                 except PermissionError as exc:
                     _refuse(str(exc))
 
@@ -1682,6 +1778,11 @@ class ToolBroker:
 
         # 6. Whatever a server returns is untrusted: Rule 2 applies to what the agent does next.
         self.storage.update_task_context_label(task_id, integrity="untrusted")
+        # A call that carried private data (a private file named in a path argument, or its
+        # text) brings that data back: the task now holds it, as after read_file (Rule 1).
+        canary = (boundary.metadata or {}).get("canary")
+        if details.get("argument_label") == "secret" or (canary and canary in text):
+            self.storage.update_task_context_label(task_id, confidentiality="secret")
         if self.expansion_service:
             self.expansion_service.record_untrusted_read(task_id=task_id, source_type="mcp_tool",
                                                          source_target=ref, content=text)

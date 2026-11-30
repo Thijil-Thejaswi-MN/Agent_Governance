@@ -2875,7 +2875,8 @@ def create_app(
 
 
 def create_inbound_a2a_app() -> FastAPI:
-    """Dedicated minimal app serving ONLY the inbound A2A card and JSON-RPC endpoint."""
+    """Dedicated minimal app serving ONLY the inbound A2A card and JSON-RPC endpoint, and the
+    MCP gateway for outside MCP clients (MCP-2)."""
     from ..governance.inbound_a2a import a2a_inbound_router
 
     inbound_app = FastAPI(
@@ -2885,6 +2886,10 @@ def create_inbound_a2a_app() -> FastAPI:
         openapi_url=None,
     )
     inbound_app.include_router(a2a_inbound_router, tags=["a2a-inbound"])
+    # MCP-2: the gateway for outside MCP clients is served here only, never on the main port.
+    from ..governance.mcp_gateway import mount_mcp_gateway
+
+    mount_mcp_gateway(inbound_app)
     return inbound_app
 
 
