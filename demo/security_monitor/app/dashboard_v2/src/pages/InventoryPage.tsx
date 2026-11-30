@@ -119,6 +119,12 @@ export const InventoryCard: React.FC<{ c: AgentCard; now: number }> = ({ c, now 
         <Fact k="Last active" v={relativeTime(c.lastActive, now) || '—'} title={c.lastActive ?? undefined} />
       </dl>
 
+      {c.builtWith && (
+        <p className="m-0 text-[13px] text-fg-2" data-built-with>
+          {c.builtWith}
+        </p>
+      )}
+
       {modelsUsed.length > 0 && (
         <p className="m-0 text-[13px] text-fg-3" data-models-used>
           Models used in its runs:{' '}

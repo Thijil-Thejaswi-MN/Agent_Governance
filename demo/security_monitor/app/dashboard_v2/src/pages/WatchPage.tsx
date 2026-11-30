@@ -225,6 +225,15 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
                   </span>
                 </div>
               )}
+              {run.task?.framework?.built_with && (
+                <div
+                  className="flex h-9 items-center rounded-xl border border-line bg-surface-2 px-3 min-w-0"
+                  id="run-framework"
+                  data-built-with={run.task.framework.framework}
+                >
+                  <span className="truncate text-[13px] text-fg-2">{run.task.framework.built_with}</span>
+                </div>
+              )}
             </div>
 
             <div className="relative z-10 w-full flex flex-col items-center">
