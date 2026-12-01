@@ -1,3 +1,4 @@
+import datetime
 import pytest
 import os
 from demo.security_monitor.app.governance.roles import Role, UserSession, PermissionMatrix, authenticate_token, hash_token
@@ -192,18 +193,25 @@ def test_standing_rules_matching(monkeypatch):
         created_at="2026-11-02T10:00:00Z",
     )
 
+    # A fixed clock inside the rule's lifetime, so the test does not depend on today's date.
+    now = datetime.datetime(2026, 11, 15, 12, 0, tzinfo=datetime.timezone.utc)
+
     # 1. Matching request matches
-    matched = match_rule([rule], req_matching, task_team="finance")
+    matched = match_rule([rule], req_matching, task_team="finance", now=now)
     assert matched is not None
     assert matched.rule_id == "rule_1"
 
     # 2. Wrong team fails
-    assert match_rule([rule], req_matching, task_team="marketing") is None
+    assert match_rule([rule], req_matching, task_team="marketing", now=now) is None
 
     # 3. Provenance-escalated request NEVER matches standing rule
     req_escalated = req_matching.model_copy(update={"escalated_by_provenance": True})
-    assert match_rule([rule], req_escalated, task_team="finance") is None
+    assert match_rule([rule], req_escalated, task_team="finance", now=now) is None
 
     # 4. HIGH risk request NEVER matches standing rule
     req_high = req_matching.model_copy(update={"effective_risk_tier": RiskTier.HIGH})
-    assert match_rule([rule], req_high, task_team="finance") is None
+    assert match_rule([rule], req_high, task_team="finance", now=now) is None
+
+    # 5. An expired rule never matches
+    after_expiry = datetime.datetime(2026, 12, 1, 10, 0, 1, tzinfo=datetime.timezone.utc)
+    assert match_rule([rule], req_matching, task_team="finance", now=after_expiry) is None
