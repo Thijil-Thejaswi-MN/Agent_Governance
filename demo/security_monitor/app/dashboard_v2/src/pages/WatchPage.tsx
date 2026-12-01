@@ -105,6 +105,7 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
     background: split.background.length,
     justBlocked: lastBlock,
     pending: run.pending,
+    mcpClient: run.task?.mcp_client_name || null,
     agentStarted: started,
     endReason: run.endReason,
     comparison: isComparison,
@@ -209,8 +210,10 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
               {run.task && (
                 <div className="flex h-9 items-center rounded-xl border border-line bg-surface-2 px-3 min-w-0" id="run-agent-line">
                   <span className="truncate text-[13px] font-medium text-fg">
-                    <span>{agentNames[run.task.agent_id] || run.task.agent_id}</span>
-                    {run.task.model ? (
+                    <span>{run.task.mcp_client_name || agentNames[run.task.agent_id] || run.task.agent_id}</span>
+                    {run.task.mcp_client_id ? (
+                      <span className="text-fg-3" data-badge="mcp-client-run"> · outside MCP client</span>
+                    ) : run.task.model ? (
                       <>
                         <span className="text-fg-3"> · runs on </span>
                         <span className="font-mono text-fg-2">
@@ -265,6 +268,7 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
               deciding={run.deciding}
               readOnly={readOnly}
               canManageRules={role === 'admin' || role === 'security_reviewer'}
+              retryable={!!run.task?.mcp_client_id}
               onAllow={scope => (hasToken ? run.approve(run.pending!.request_id, scope) : openAuthModal())}
               onDeny={reason => (hasToken ? run.deny(run.pending!.request_id, reason) : openAuthModal())}
             />

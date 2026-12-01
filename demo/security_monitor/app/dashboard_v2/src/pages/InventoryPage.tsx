@@ -17,7 +17,7 @@ import { StatusPill } from '../components/ui/StatusPill';
 import { Button } from '../components/ui/Button';
 import { useAuth } from '../context/AuthContext';
 import { McpDefinitionDiffView } from '../components/mcp/McpCallRows';
-import { McpApprovedTool } from '../types';
+import { McpApprovedTool, McpClientMeta } from '../types';
 
 export const RISK_LABELS: Record<Risk, { label: string }> = {
   high: { label: 'High risk' },
@@ -467,6 +467,75 @@ export const McpServerCard: React.FC<{
   );
 };
 
+/** MCP-2: an outside MCP client (an IDE assistant, a chat app) that reaches our MCP tools
+ * only through the gateway. Only server-returned data is shown. */
+const McpClientCard: React.FC<{ item: AgentInventoryItem }> = ({ item }) => {
+  const meta = (item.metadata || {}) as Partial<McpClientMeta>;
+  const revoked = !!meta.revoked || String(item.status || '').toUpperCase() === 'REVOKED';
+  const clientId = meta.client_id || item.agent_id;
+  const tools = Array.isArray(meta.allowed_tools) ? meta.allowed_tools : [];
+  return (
+    <li
+      className="card p-5 rounded-xl border border-line bg-surface-1 flex flex-col gap-3 min-w-0"
+      data-mcp-client-card={clientId}
+      data-mcp-client-status={revoked ? 'revoked' : 'active'}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[16px] font-semibold text-fg [overflow-wrap:anywhere] min-w-0">{item.name || clientId}</span>
+            <span
+              className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold text-info border border-line bg-surface-2"
+              data-badge="mcp-client"
+            >
+              MCP client
+            </span>
+          </div>
+          <span className="font-mono text-[12px] text-fg-3 [overflow-wrap:anywhere]">{meta.endpoint || clientId}</span>
+        </div>
+        <StatusPill tone={revoked ? 'bad' : 'ok'} label={revoked ? 'revoked' : 'active'} />
+      </div>
+      <div className="grid grid-cols-3 gap-2" data-mcp-client-counts>
+        <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 flex flex-col min-w-0">
+          <span className="text-[11px] text-fg-3">Calls</span>
+          <span className="text-[16px] font-semibold text-fg" data-mcp-client-calls>{meta.calls ?? 0}</span>
+        </div>
+        <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 flex flex-col min-w-0">
+          <span className="text-[11px] text-fg-3">Refused</span>
+          <span className={`text-[16px] font-semibold ${meta.refused_calls ? 'text-bad' : 'text-fg'}`} data-mcp-client-refused>
+            {meta.refused_calls ?? 0}
+          </span>
+        </div>
+        <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 flex flex-col min-w-0">
+          <span className="text-[11px] text-fg-3">Sessions</span>
+          <span className="text-[16px] font-semibold text-fg" data-mcp-client-sessions>
+            {meta.sessions ?? 0}
+            {meta.open_sessions ? <span className="text-[11px] font-normal text-fg-3"> · {meta.open_sessions} open</span> : null}
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-col gap-2" data-mcp-client-tools>
+        <span className="text-[12px] text-fg-3 font-medium">Allowed tools</span>
+        {tools.length === 0 ? (
+          <span className="text-[12px] font-mono text-fg-3">none</span>
+        ) : (
+          <ul className="list-none m-0 p-0 flex flex-wrap gap-1.5">
+            {tools.map(t => (
+              <li key={t} className="font-mono text-[12px] text-fg-2 px-2 py-0.5 rounded border border-line bg-surface-2 [overflow-wrap:anywhere]">
+                {t}
+              </li>
+            ))}
+          </ul>
+        )}
+        <span className="text-[11px] text-fg-3 [overflow-wrap:anywhere]">
+          Highest label: {meta.max_label || 'internal'} · Sends data out: {meta.allow_sends_out ? 'allowed' : 'no'} · Up to{' '}
+          {meta.calls_per_minute ?? 0} calls a minute
+        </span>
+      </div>
+    </li>
+  );
+};
+
 export const InventoryPage: React.FC = () => {
   const { role } = useAuth();
   const [activeTab, setActiveTab] = useState<'inventory' | 'discovered'>('inventory');
@@ -612,6 +681,7 @@ export const InventoryPage: React.FC = () => {
       item.classification === 'OUTSIDE_A2A'
   );
   const mcpServers = inventory.filter(item => item.kind === 'mcp_server' || item.classification === 'MCP_SERVER');
+  const mcpClients = inventory.filter(item => item.kind === 'mcp_client' || item.classification === 'MCP_CLIENT');
   const reapprove = async (serverId: string, t: McpApprovedTool) => {
     await api.approveMcpTools(serverId, [
       { name: t.name, sends_out: t.sends_out, path_args: t.path_args, max_label: t.max_label },
@@ -622,6 +692,7 @@ export const InventoryPage: React.FC = () => {
     item =>
       item.kind !== 'outside_a2a' &&
       item.kind !== 'mcp_server' &&
+      item.kind !== 'mcp_client' &&
       item.metadata?.kind !== 'outside_a2a' &&
       item.classification !== 'OUTSIDE_A2A' &&
       (item.classification === 'DISCOVERED_A2A' || item.metadata?.a2a_card)
@@ -775,6 +846,23 @@ export const InventoryPage: React.FC = () => {
                 <ul id="mcp-servers-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {mcpServers.map(m => (
                     <McpServerCard key={m.agent_id} item={m} canApprove={role === 'admin'} onReapprove={reapprove} />
+                  ))}
+                </ul>
+              </section>
+            )}
+
+            {mcpClients.length > 0 && (
+              <section className="flex flex-col gap-3" id="mcp-clients-section">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <h2 className="m-0 text-[18px] sm:text-[20px] font-semibold text-fg">Outside MCP clients</h2>
+                  <span className="text-[13px] text-fg-3">
+                    MCP clients we didn't write, using approved tools through the gateway. We see and check what they reach
+                    through us, not what they do on their own machine.
+                  </span>
+                </div>
+                <ul id="mcp-clients-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {mcpClients.map(m => (
+                    <McpClientCard key={m.agent_id} item={m} />
                   ))}
                 </ul>
               </section>

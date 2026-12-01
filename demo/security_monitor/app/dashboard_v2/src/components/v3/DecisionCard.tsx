@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bot, FileText, Globe } from 'lucide-react';
 import { ExpansionItem } from '../../types';
 import { api } from '../../api/client';
-import { decisionLead, decisionWarning, formatCountdown, secondsLeft } from '../../logic/plain';
+import { decisionLead, decisionWarning, formatCountdown, retryCountdown, secondsLeft } from '../../logic/plain';
 import { fileName } from '../../logic/runView';
 import { Button } from '../ui/Button';
 import {
@@ -92,7 +92,9 @@ export const DecisionCard: React.FC<{
   onDeny: (reason: string) => void;
   readOnly?: boolean;
   canManageRules?: boolean;
-}> = ({ exp, triedBefore, deciding, onAllow, onDeny, readOnly, canManageRules = false }) => {
+  // MCP-2: the request is from an outside MCP client's call, which can be retried.
+  retryable?: boolean;
+}> = ({ exp, triedBefore, deciding, onAllow, onDeny, readOnly, canManageRules = false, retryable = false }) => {
   const [now, setNow] = useState(Date.now());
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState('');
@@ -271,7 +273,7 @@ export const DecisionCard: React.FC<{
       )}
 
       <span id="decision-countdown" className="text-[14px]" style={{ color: left <= 30 ? 'var(--wait-lighter)' : 'var(--text-3)' }}>
-        {formatCountdown(left)}
+        {retryable ? retryCountdown(left) : formatCountdown(left)}
       </span>
     </div>
   );

@@ -150,6 +150,12 @@ class TaskSpec:
     initial_integrity: str = "trusted"
     inbound_meta: dict[str, Any] | None = None
     use_broker: bool = False
+    # MCP-2: a governed session task of an outside MCP client. There is no agent of ours: the
+    # sandbox holds an idle placeholder (agent_shim in "session_holder" mode, blocked on stdin)
+    # so the session has a task cgroup, egress proxy and sensor for its stdio servers. The
+    # gateway calls the broker directly and ends the session by closing the holder's stdin.
+    # {"client_id", "display_name", "max_label", "group_kind", "group_key"}
+    mcp_session: dict[str, Any] | None = None
 
     @classmethod
     def from_file(cls, path: str | Path) -> "TaskSpec":
@@ -647,6 +653,17 @@ def _offered_tools(spec: "TaskSpec") -> list[dict[str, Any]] | None:
     limit = set(spec.agent_tools)
     return [t for t in base if t.get("function", {}).get("name") in limit]
 
+def _mcp_client_record(storage: GovernanceStorage, task_id: str, session: dict[str, Any]) -> dict[str, Any]:
+    """MCP-2: who the session was for, and every call with its verdict and approvals."""
+    from .mcp_gateway import session_record
+
+    try:
+        return session_record(storage, task_id, session)
+    except Exception as exc:  # the receipt is still written; say what is missing
+        return {**{k: session.get(k) for k in ("client_id", "display_name", "group_kind", "group_key")},
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _tool_call_attribution(tool_calls: list[dict[str, Any]], records: list[dict[str, Any]]) -> dict[str, Any]:
     """Receipt section: each command a tool call ran, its cgroup, and the OS events labelled with it."""
     by_call: dict[str, int] = {}
@@ -951,6 +968,18 @@ class TaskLauncher:
         if tid:
             self.storage.flush(tid)
 
+    def end_session(self) -> bool:
+        """MCP-2: ends a session task normally (the holder sees EOF on stdin and exits)."""
+        with self.status_lock:
+            fd = self.live.pop("hold_w", None)
+        if fd is None:
+            return False
+        try:
+            os.close(fd)
+        except OSError:
+            return False
+        return True
+
     def stop(self, reason: str = "operator_stop") -> None:
         """Terminates the task cgroup and marks the termination reason."""
         for ch in list(self.child_launchers):
@@ -1169,7 +1198,7 @@ class TaskLauncher:
                 boundary.tools = list(fb.get("tools") or [])
                 boundary.network = list(fb.get("network") or [])
                 boundary.peer_agents = list(fb.get("peer_agents") or [])
-                boundary.derived_by = "inbound_a2a_ceiling"
+                boundary.derived_by = "mcp_client_ceiling" if spec.mcp_session else "inbound_a2a_ceiling"
                 self.storage.save_boundary(boundary)
             else:
                 if spec.files_read is not None:
@@ -1215,6 +1244,11 @@ class TaskLauncher:
             ]
         if spec.sensitive_patterns is not None:
             boundary.metadata["sensitive_patterns"] = spec.sensitive_patterns
+        if spec.mcp_session:
+            # The client's own ceiling: the broker caps every tool's max_label with it.
+            boundary.metadata["mcp_client"] = {k: spec.mcp_session.get(k) for k in
+                                               ("client_id", "display_name", "group_kind", "group_key")}
+            boundary.metadata["mcp_max_label"] = spec.mcp_session.get("max_label") or "internal"
 
         if spec.agent_tools is not None:
             # Checked by the broker before the task boundary: a tool outside the agent's limit is
@@ -1363,6 +1397,7 @@ class TaskLauncher:
 
         token = f"gov_tok_{uuid.uuid4().hex}"
         self.storage.save_token(token, task_id, task.agent_id)
+        self.live["token"] = token
 
         # Initialize task context label
         init_integ = "untrusted" if getattr(spec, "initial_integrity", "trusted") == "untrusted" else "trusted"
@@ -1531,6 +1566,7 @@ class TaskLauncher:
         ))
         broker.mcp_runtime = mcp_runtime
         self.live["mcp_runtime"] = mcp_runtime
+        self.live["broker"] = broker
         t_broker_end = time.monotonic()
         # "Allow for N minutes": a grant past its end time is taken back like a cancel.
         expiry_stop = threading.Event()
@@ -1629,6 +1665,9 @@ class TaskLauncher:
             "condition": cond,
             "client_mode": "direct" if is_direct else "broker",
         }
+        if spec.mcp_session:
+            shim_task["mode"] = "session_holder"
+            shim_task["tools_schema"] = []
         if framework is not None:
             # Only the governed tools in the boundary, and that the governed client can run.
             fw_names = {"read_file", "write_file", "http_get", "http_post", "call_agent", "call_agents", "request_access"}
@@ -1731,13 +1770,20 @@ class TaskLauncher:
                     cgroup_mode_fallback_reason = f"direct cgroup creation failed ({e}); falling back to systemd scope"
 
         launcher_cg = cgroup_ctl.read_proc_cgroup(os.getpid())
+        # MCP-2: the session holder blocks on stdin; closing the write end ends the session.
+        hold_r: int | None = None
+        stdin_src: Any = subprocess.DEVNULL
+        if spec.mcp_session:
+            hold_r, hold_w = os.pipe()
+            self.live["hold_w"] = hold_w
+            stdin_src = hold_r
         stdout_f = open(control / "sandbox_stdout.log", "wb")
         stderr_f = open(control / "sandbox_stderr.log", "wb")
         pass_fds = (token_r, task_r, result_w, events_w, gate_r) if status_w == -1 else (token_r, task_r, result_w, events_w, gate_r, status_w)
 
         if selected_cgroup_mode == "direct" and direct_cg_dir is not None:
             cmd = [*env_args, *chain]
-            proc = subprocess.Popen(cmd, cwd=str(ws), stdout=stdout_f, stderr=stderr_f, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(cmd, cwd=str(ws), stdout=stdout_f, stderr=stderr_f, stdin=stdin_src,
                                     pass_fds=pass_fds)
             try:
                 (direct_cg_dir / "cgroup.procs").write_text(str(proc.pid))
@@ -1753,11 +1799,13 @@ class TaskLauncher:
             # child cgroup (call_NNN) for attribution. Freeze and kill act on the whole subtree.
             cmd = ["systemd-run", "--user", "--scope", "--quiet", "-p", "Delegate=yes", f"--unit={unit}", "--",
                    *env_args, *chain]
-            proc = subprocess.Popen(cmd, cwd=str(ws), stdout=stdout_f, stderr=stderr_f, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(cmd, cwd=str(ws), stdout=stdout_f, stderr=stderr_f, stdin=stdin_src,
                                     pass_fds=pass_fds)
 
         for fd in (token_r, task_r, result_w, events_w, gate_r):
             os.close(fd)
+        if hold_r is not None:
+            os.close(hold_r)
         if status_w != -1:
             os.close(status_w)
         self.live["scope_pid"] = proc.pid
@@ -2052,6 +2100,7 @@ class TaskLauncher:
 
             t_rpc_start = time.monotonic()
             mcp_runtime.close("task_ended")
+            self.end_session()  # MCP-2: never leave the holder's pipe open
             rpc.stop()
             rpc_stop_s = time.monotonic() - t_rpc_start
 
@@ -2197,6 +2246,8 @@ class TaskLauncher:
                 "rpc_connections_refused": rpc.connections_refused,
                 "tool_call_attribution": _tool_call_attribution(rpc.tool_calls, correlator.records),
                 "mcp_servers": mcp_runtime.summary(),
+                **({"mcp_client": _mcp_client_record(self.storage, task_id, spec.mcp_session)}
+                   if spec.mcp_session else {}),
                 **({"framework": {k: framework[k] for k in ("framework", "display", "version", "built_with",
                                                               "module", "module_sha256", "factory")}}
                    if framework is not None else {}),

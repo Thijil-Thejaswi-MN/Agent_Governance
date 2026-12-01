@@ -45,6 +45,8 @@ export interface SentenceInput {
   blocked: BlockedAttempt[];
   justBlocked?: BlockedAttempt | null;
   pending?: Pick<ExpansionItem, 'resource_type'> | null;
+  // MCP-2: the outside MCP client this session task belongs to (its display name).
+  mcpClient?: string | null;
   agentStarted?: boolean;
   endReason?: string | null;
   // Comparison run (kernel lock off): attempts the sandbox would block got through.
@@ -81,6 +83,7 @@ export function statusSentence(v: SentenceInput): string {
       return 'The agent is working.';
     }
     case 'waiting_approval':
+      if (v.mcpClient && v.pending?.resource_type === 'flow') return `${v.mcpClient} is waiting for your OK.`;
       return wantsHeadline(v.pending?.resource_type);
     case 'stopping':
       return 'Stopping the agent…';
@@ -195,6 +198,16 @@ export function formatCountdown(secondsLeft: number): string {
   const mm = Math.floor(s / 60);
   const ss = String(s % 60).padStart(2, '0');
   return `Decide within ${mm}:${ss}, or it stays blocked.`;
+}
+
+// MCP-2: an outside MCP client's call waits for a while, then the client is told to retry.
+// The request stays open, so a decision made later still counts for the retried call.
+export function retryCountdown(secondsLeft: number): string {
+  if (secondsLeft <= 0) return 'The client was told to retry. Your decision still counts.';
+  const s = Math.ceil(secondsLeft);
+  const mm = Math.floor(s / 60);
+  const ss = String(s % 60).padStart(2, '0');
+  return `The call waits ${mm}:${ss} for you. After that the client is told to retry; your decision still counts.`;
 }
 
 export function secondsLeft(exp: Pick<ExpansionItem, 'created_at' | 'timeout_seconds'>, now: number): number {

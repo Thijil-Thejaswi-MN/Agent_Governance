@@ -40,6 +40,9 @@ export interface TaskRecord {
   can_call_agents?: boolean; // its boundary lists peer agents: it may start agent conversations
   inbound_caller_id?: string | null;
   inbound_caller_name?: string | null;
+  // MCP-2: a governed session task of an outside MCP client
+  mcp_client_id?: string | null;
+  mcp_client_name?: string | null;
 }
 
 export interface TaskBoundary {
@@ -692,6 +695,23 @@ export interface McpCallRow {
   definition_hash?: string | null;
   definition_diff?: McpDefinitionDiff[] | null;
   call_id?: string | null;
+}
+
+/** An outside MCP client (MCP-2), as the inventory lists it (metadata of a kind "mcp_client" item). */
+export interface McpClientMeta {
+  client_id: string;
+  endpoint: string;
+  allowed_tools: string[];
+  files: string[];
+  max_label: string;
+  allow_sends_out: boolean;
+  calls_per_minute: number;
+  revoked: boolean;
+  revoked_at?: string | null;
+  calls: number;
+  refused_calls: number;
+  sessions: number;
+  open_sessions: number;
 }
 
 /** An approved tool of an MCP server, as the inventory lists it. */

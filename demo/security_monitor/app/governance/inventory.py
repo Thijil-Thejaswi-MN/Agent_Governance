@@ -610,6 +610,45 @@ class AgentInventoryService:
                 },
             )
 
+        # 6. Outside MCP clients (MCP-2): what each may reach through the gateway, and its use.
+        for mc in (self.storage.list_mcp_clients(include_revoked=True) if hasattr(self.storage, "list_mcp_clients") else []):
+            cid = mc["client_id"]
+            sessions = self.storage.list_mcp_client_sessions(cid)
+            open_sessions = [x for x in sessions if x["status"] in ("starting", "active")]
+            calls = sum(int(x["calls"]) for x in sessions)
+            refused = sum(int(x["refused"]) for x in sessions)
+            last = max((x.get("last_call_at") or x["started_at"] for x in sessions), default=None)
+            inventory[f"mcp_client:{cid}"] = AgentInventoryItem(
+                agent_id=f"mcp_client:{cid}",
+                name=mc["display_name"],
+                owner=mc.get("created_by") or "MCP client",
+                classification="MCP_CLIENT",
+                status="REVOKED" if mc.get("revoked") else "ACTIVE",
+                last_seen_utc=last or mc.get("created_at"),
+                description=None,
+                skills=list(mc.get("allowed_tools") or []),
+                governance_state="revoked" if mc.get("revoked") else f"{calls} call{'s' if calls != 1 else ''} through the gateway",
+                kind="mcp_client",
+                metadata={
+                    "kind": "mcp_client",
+                    "mcp_client": True,
+                    "client_id": cid,
+                    "endpoint": f"/mcp/{cid}",
+                    "allowed_tools": list(mc.get("allowed_tools") or []),
+                    "files": list(mc.get("files") or []),
+                    "max_label": mc.get("max_label") or "internal",
+                    "allow_sends_out": bool(mc.get("allow_sends_out")),
+                    "calls_per_minute": int(mc.get("calls_per_minute") or 0),
+                    "revoked": bool(mc.get("revoked")),
+                    "revoked_at": mc.get("revoked_at"),
+                    "calls": calls,
+                    "refused_calls": refused,
+                    "sessions": len(sessions),
+                    "open_sessions": len(open_sessions),
+                    "session_task_ids": [x["task_id"] for x in sessions][-20:],
+                },
+            )
+
         return sorted(list(inventory.values()), key=lambda x: (x.classification != "SHADOW", x.agent_id))
 
     def get_alerts(self) -> list[dict[str, Any]]:

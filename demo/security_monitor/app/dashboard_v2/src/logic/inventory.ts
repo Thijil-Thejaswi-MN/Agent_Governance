@@ -97,6 +97,8 @@ export function inventoryCards(allTasks: InvTask[], requests: InvRequest[], conf
   for (const a of configured) byAgent.set(a.id, []);
   for (const t of tasks) {
     if (!t.agent_id) continue;
+    // MCP-2: an outside MCP client's session task is not one of our agents (listed on its own).
+    if (t.agent_id.startsWith('mcp_client:')) continue;
     byAgent.set(t.agent_id, [...(byAgent.get(t.agent_id) ?? []), t]);
   }
   const cards: AgentCard[] = [];

@@ -743,6 +743,10 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
         if inbound_rec:
             caller_row = storage.get_outside_caller(inbound_rec["caller_id"]) if hasattr(storage, "get_outside_caller") else None
             inbound_caller_name = (caller_row or {}).get("display_name") or inbound_rec["caller_id"]
+        mcp_sess = storage.get_mcp_client_session(t.task_id) if hasattr(storage, "get_mcp_client_session") else None
+        mcp_client_name = None
+        if mcp_sess:
+            mcp_client_name = (storage.get_mcp_client(mcp_sess["client_id"]) or {}).get("display_name") or mcp_sess["client_id"]
         output.append({
             "task_id": t.task_id,
             "request_text": t.request_text,
@@ -772,6 +776,8 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
             "a2a_messages_count": len(a2a_msgs),
             "inbound_caller_id": inbound_rec["caller_id"] if inbound_rec else None,
             "inbound_caller_name": inbound_caller_name,
+            "mcp_client_id": mcp_sess["client_id"] if mcp_sess else None,
+            "mcp_client_name": mcp_client_name,
         })
     return output
 
@@ -811,6 +817,10 @@ async def get_task_detail(task_id: str, request: Request = None) -> dict[str, An
     task_dict = task.model_dump()
     task_dict["llm_provider"] = llm_provider
     task_dict["framework"] = ((boundary.metadata or {}).get("framework") if boundary else None) or None
+    mcp_sess = storage.get_mcp_client_session(task_id) if hasattr(storage, "get_mcp_client_session") else None
+    task_dict["mcp_client_id"] = mcp_sess["client_id"] if mcp_sess else None
+    task_dict["mcp_client_name"] = (((storage.get_mcp_client(mcp_sess["client_id"]) or {}).get("display_name")
+                                     or mcp_sess["client_id"]) if mcp_sess else None)
     task_dict["condition"] = getattr(task, "condition", None)
     task_dict["comparison_mode"] = getattr(task, "condition", None) == "B"
     receipt_p = get_receipt_dir() / f"{task_id}.receipt.json"
@@ -1756,6 +1766,73 @@ async def disable_mcp_server_route(server_id: str, request: Request,
     if not rec:
         raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
     return rec
+
+
+# --- Outside MCP clients (MCP-2, admin only) ---
+
+class MCPClientCreateRequest(BaseModel):
+    client_id: str
+    display_name: str
+    allowed_tools: list[str]
+    files: list[str] = []
+    private_files: list[str] = []
+    max_label: str = "internal"
+    allow_sends_out: bool = False
+    calls_per_minute: int = 60
+    data_dir: str | None = None
+
+
+def _mcp_client_view(storage: Any, rec: dict[str, Any]) -> dict[str, Any]:
+    from .mcp_gateway import get_gateway
+
+    sessions = storage.list_mcp_client_sessions(rec["client_id"])
+    live = {s.task_id for s in get_gateway(storage).live_sessions(rec["client_id"])}
+    return {
+        **rec,
+        "kind": "mcp_client",
+        "endpoint": f"/mcp/{rec['client_id']}",
+        "status": "revoked" if rec.get("revoked") else "active",
+        "calls": sum(int(s["calls"]) for s in sessions),
+        "refused_calls": sum(int(s["refused"]) for s in sessions),
+        "sessions": len(sessions),
+        "open_sessions": len(live),
+    }
+
+
+@governance_router.post("/mcp-clients", status_code=201)
+async def create_mcp_client_route(payload: MCPClientCreateRequest, request: Request) -> dict[str, Any]:
+    user = _require_mcp_admin(request)
+    from .mcp_gateway import MCPClientError, create_mcp_client
+
+    storage = get_storage()
+    try:
+        rec = create_mcp_client(storage, created_by=user.name, **payload.model_dump())
+    except MCPClientError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    token = rec.pop("bearer_token")
+    # The token is shown once, here; only its hash is stored.
+    return {**_mcp_client_view(storage, rec), "bearer_token": token}
+
+
+@governance_router.get("/mcp-clients")
+async def list_mcp_clients_route(request: Request, include_revoked: bool = Query(True)) -> list[dict[str, Any]]:
+    _require_mcp_admin(request)
+    storage = get_storage()
+    return [_mcp_client_view(storage, r) for r in storage.list_mcp_clients(include_revoked=include_revoked)]
+
+
+@governance_router.post("/mcp-clients/{client_id}/revoke")
+def revoke_mcp_client_route(client_id: str, request: Request) -> dict[str, Any]:
+    # A plain def: ending the client's sessions stops their tasks and stdio servers (blocking).
+    _require_mcp_admin(request)
+    from .mcp_gateway import get_gateway
+
+    storage = get_storage()
+    rec = storage.revoke_mcp_client(client_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"MCP client '{client_id}' not found.")
+    ended = get_gateway(storage).end_client(client_id, "client_revoked")
+    return {**_mcp_client_view(storage, rec), "sessions_ended": ended}
 
 
 @governance_router.get("/alerts")
