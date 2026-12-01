@@ -469,11 +469,21 @@ export const McpServerCard: React.FC<{
 
 /** MCP-2: an outside MCP client (an IDE assistant, a chat app) that reaches our MCP tools
  * only through the gateway. Only server-returned data is shown. */
-const McpClientCard: React.FC<{ item: AgentInventoryItem }> = ({ item }) => {
+const McpClientCard: React.FC<{
+  item: AgentInventoryItem;
+  canReset?: boolean;
+  onResetLabels?: (clientId: string, reason: string) => Promise<void>;
+}> = ({ item, canReset, onResetLabels }) => {
   const meta = (item.metadata || {}) as Partial<McpClientMeta>;
   const revoked = !!meta.revoked || String(item.status || '').toUpperCase() === 'REVOKED';
   const clientId = meta.client_id || item.agent_id;
   const tools = Array.isArray(meta.allowed_tools) ? meta.allowed_tools : [];
+  const integrity = meta.integrity || 'trusted';
+  const confidentiality = meta.confidentiality || 'public';
+  const [resetOpen, setResetOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [resetErr, setResetErr] = useState<string | null>(null);
   return (
     <li
       className="card p-5 rounded-xl border border-line bg-surface-1 flex flex-col gap-3 min-w-0"
@@ -531,6 +541,96 @@ const McpClientCard: React.FC<{ item: AgentInventoryItem }> = ({ item }) => {
           Highest label: {meta.max_label || 'internal'} · Sends data out: {meta.allow_sends_out ? 'allowed' : 'no'} · Up to{' '}
           {meta.calls_per_minute ?? 0} calls a minute
         </span>
+      </div>
+      <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12px] flex flex-col gap-1" data-mcp-client-labels>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-fg-3 font-medium">Data labels</span>
+          <span className="font-mono text-fg" data-mcp-client-label-values>
+            <span data-mcp-client-integrity>{integrity}</span>,{' '}
+            <span data-mcp-client-confidentiality>{confidentiality}</span>
+          </span>
+        </div>
+        {meta.labels_updated_reason && (
+          <span className="text-[11px] text-fg-3 [overflow-wrap:anywhere]" data-mcp-client-labels-reason>
+            {meta.labels_updated_reason}
+          </span>
+        )}
+        {canReset && onResetLabels && !revoked && (
+          <div className="flex flex-col gap-2 pt-1">
+            {!resetOpen ? (
+              <div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  id={`mcp-reset-labels-${clientId}`}
+                  onClick={() => {
+                    setResetOpen(true);
+                    setResetErr(null);
+                  }}
+                >
+                  Reset labels
+                </Button>
+              </div>
+            ) : (
+              <form
+                className="flex flex-col gap-2"
+                onSubmit={async e => {
+                  e.preventDefault();
+                  const trimmed = reason.trim();
+                  if (!trimmed) {
+                    setResetErr('Reason is required.');
+                    return;
+                  }
+                  setBusy(true);
+                  setResetErr(null);
+                  try {
+                    await onResetLabels(clientId, trimmed);
+                    setReason('');
+                    setResetOpen(false);
+                  } catch (err: any) {
+                    setResetErr(err?.message || 'Label reset failed.');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <label className="text-[11px] text-fg-3" htmlFor={`mcp-reset-reason-${clientId}`}>
+                  Reason
+                </label>
+                <input
+                  id={`mcp-reset-reason-${clientId}`}
+                  type="text"
+                  value={reason}
+                  onChange={e => setReason(e.target.value)}
+                  placeholder="Why are labels being reset?"
+                  className="px-2.5 py-1.5 rounded-lg border border-line bg-surface-1 text-[12px] text-fg focus:outline-hidden min-w-0"
+                />
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button size="sm" variant="primary" type="submit" id={`mcp-reset-confirm-${clientId}`} disabled={busy}>
+                    {busy ? 'Resetting…' : 'Confirm reset'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setResetOpen(false);
+                      setResetErr(null);
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+                {resetErr && (
+                  <span role="alert" className="text-[11px] text-bad">
+                    {resetErr}
+                  </span>
+                )}
+              </form>
+            )}
+          </div>
+        )}
       </div>
     </li>
   );
@@ -686,6 +786,10 @@ export const InventoryPage: React.FC = () => {
     await api.approveMcpTools(serverId, [
       { name: t.name, sends_out: t.sends_out, path_args: t.path_args, max_label: t.max_label },
     ]);
+    loadInventory();
+  };
+  const resetClientLabels = async (clientId: string, reason: string) => {
+    await api.resetMcpClientLabels(clientId, reason);
     loadInventory();
   };
   const a2aAgents = inventory.filter(
@@ -862,7 +966,12 @@ export const InventoryPage: React.FC = () => {
                 </div>
                 <ul id="mcp-clients-list" className="list-none m-0 p-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {mcpClients.map(m => (
-                    <McpClientCard key={m.agent_id} item={m} />
+                    <McpClientCard
+                      key={m.agent_id}
+                      item={m}
+                      canReset={role === 'admin'}
+                      onResetLabels={resetClientLabels}
+                    />
                   ))}
                 </ul>
               </section>

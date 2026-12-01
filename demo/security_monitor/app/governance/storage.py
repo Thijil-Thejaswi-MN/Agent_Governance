@@ -588,6 +588,10 @@ class GovernanceStorage:
                     allow_sends_out INTEGER NOT NULL DEFAULT 0,
                     calls_per_minute INTEGER NOT NULL DEFAULT 60,
                     data_dir TEXT,
+                    integrity TEXT NOT NULL DEFAULT 'trusted',
+                    confidentiality TEXT NOT NULL DEFAULT 'public',
+                    labels_updated_at TEXT,
+                    labels_updated_reason TEXT,
                     revoked INTEGER NOT NULL DEFAULT 0,
                     revoked_at TEXT,
                     created_by TEXT,
@@ -595,6 +599,16 @@ class GovernanceStorage:
                     updated_at TEXT NOT NULL
                 )
             """)
+            for col_ddl in (
+                "ALTER TABLE mcp_clients ADD COLUMN integrity TEXT NOT NULL DEFAULT 'trusted'",
+                "ALTER TABLE mcp_clients ADD COLUMN confidentiality TEXT NOT NULL DEFAULT 'public'",
+                "ALTER TABLE mcp_clients ADD COLUMN labels_updated_at TEXT",
+                "ALTER TABLE mcp_clients ADD COLUMN labels_updated_reason TEXT",
+            ):
+                try:
+                    cursor.execute(col_ddl)
+                except Exception:
+                    pass
 
             # 22. Governed session tasks of outside MCP clients (MCP-2).
             cursor.execute("""
@@ -2199,6 +2213,23 @@ class GovernanceStorage:
             r = conn.execute("SELECT 1 FROM task_freezes WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
             return r is not None
 
+    @staticmethod
+    def _normalize_context_label(integrity: str | None = None, confidentiality: str | None = None) -> tuple[str, str]:
+        integ = "untrusted" if integrity == "untrusted" else "trusted"
+        conf_rank = {"public": 0, "internal": 1, "secret": 2}.get(confidentiality or "public", 0)
+        return integ, {0: "public", 1: "internal", 2: "secret"}[conf_rank]
+
+    @staticmethod
+    def _label_join_sql(table: str) -> str:
+        return (
+            f"integrity = CASE WHEN {table}.integrity = 'untrusted' OR ? = 'untrusted' "
+            f"THEN 'untrusted' ELSE 'trusted' END, "
+            f"confidentiality = CASE "
+            f"WHEN {table}.confidentiality = 'secret' OR ? = 'secret' THEN 'secret' "
+            f"WHEN {table}.confidentiality = 'internal' OR ? = 'internal' THEN 'internal' "
+            f"ELSE 'public' END"
+        )
+
     def update_task_context_label(
         self,
         task_id: str,
@@ -2211,8 +2242,7 @@ class GovernanceStorage:
         The most restrictive value is chosen inside one SQL statement, so two threads raising
         the label at the same time can never write a lower value over a higher one.
         """
-        integ = "untrusted" if integrity == "untrusted" else "trusted"
-        conf_rank = {"public": 0, "internal": 1, "secret": 2}.get(confidentiality or "public", 0)
+        integ, conf = self._normalize_context_label(integrity, confidentiality)
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.get_connection() as conn:
             conn.execute(
@@ -2229,10 +2259,27 @@ class GovernanceStorage:
                         ELSE 'public' END,
                     updated_at = excluded.updated_at
                 """,
-                (task_id, integ, {0: "public", 1: "internal", 2: "secret"}[conf_rank], now_utc),
+                (task_id, integ, conf, now_utc),
             )
             conn.commit()
         return self.get_task_context_label(task_id)
+
+    def reset_task_context_label(self, task_id: str) -> None:
+        """Admin-only reset of a live MCP session task's context label back to baseline."""
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_context_labels (task_id, integrity, confidentiality, updated_at)
+                VALUES (?, 'trusted', 'public', ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    integrity = 'trusted',
+                    confidentiality = 'public',
+                    updated_at = excluded.updated_at
+                """,
+                (task_id, now_utc),
+            )
+            conn.commit()
 
     # --- Exposed Agents (Inbound A2A v1.0) ---
 
@@ -2424,6 +2471,7 @@ class GovernanceStorage:
 
     @staticmethod
     def _row_to_mcp_client(r: Any) -> dict[str, Any]:
+        keys = set(r.keys())
         return {
             "client_id": r["client_id"],
             "display_name": r["display_name"],
@@ -2434,6 +2482,10 @@ class GovernanceStorage:
             "allow_sends_out": bool(r["allow_sends_out"]),
             "calls_per_minute": int(r["calls_per_minute"]),
             "data_dir": r["data_dir"],
+            "integrity": str(r["integrity"] or "trusted") if "integrity" in keys else "trusted",
+            "confidentiality": str(r["confidentiality"] or "public") if "confidentiality" in keys else "public",
+            "labels_updated_at": r["labels_updated_at"] if "labels_updated_at" in keys else None,
+            "labels_updated_reason": r["labels_updated_reason"] if "labels_updated_reason" in keys else None,
             "revoked": bool(r["revoked"]),
             "revoked_at": r["revoked_at"],
             "created_by": r["created_by"],
@@ -2508,6 +2560,75 @@ class GovernanceStorage:
             )
             conn.commit()
         return self.get_mcp_client(client_id)
+
+    def get_mcp_client_labels(self, client_id: str) -> TaskContextLabel:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT integrity, confidentiality FROM mcp_clients WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            if r:
+                return TaskContextLabel(str(r["integrity"] or "trusted"), str(r["confidentiality"] or "public"))
+            return TaskContextLabel("trusted", "public")
+
+    def raise_mcp_client_labels(
+        self,
+        client_id: str,
+        integrity: str | None = None,
+        confidentiality: str | None = None,
+        reason: str | None = None,
+    ) -> TaskContextLabel:
+        """Raises a client's label high-water mark using the same monotonic join as task labels."""
+        integ, conf = self._normalize_context_label(integrity, confidentiality)
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        join_sql = self._label_join_sql("mcp_clients")
+        with self.get_connection() as conn:
+            prev = conn.execute(
+                "SELECT integrity, confidentiality FROM mcp_clients WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            if not prev:
+                return TaskContextLabel("trusted", "public")
+            conn.execute(
+                f"UPDATE mcp_clients SET {join_sql} WHERE client_id = ?",
+                (integ, conf, conf, client_id),
+            )
+            after = conn.execute(
+                "SELECT integrity, confidentiality FROM mcp_clients WHERE client_id = ?",
+                (client_id,),
+            ).fetchone()
+            if after and (
+                str(after["integrity"]) != str(prev["integrity"])
+                or str(after["confidentiality"]) != str(prev["confidentiality"])
+            ):
+                conn.execute(
+                    "UPDATE mcp_clients SET labels_updated_at = ?, labels_updated_reason = ?, updated_at = ? "
+                    "WHERE client_id = ?",
+                    (now_utc, reason or "tool call", now_utc, client_id),
+                )
+            conn.commit()
+            if after:
+                return TaskContextLabel(str(after["integrity"]), str(after["confidentiality"]))
+            return TaskContextLabel("trusted", "public")
+
+    def reset_mcp_client_labels(
+        self, client_id: str, *, reason: str, reset_by: str
+    ) -> tuple[dict[str, Any] | None, TaskContextLabel]:
+        """Admin-only reset of a client's label high-water mark back to ('trusted', 'public')."""
+        prev = self.get_mcp_client(client_id)
+        if not prev:
+            return None, TaskContextLabel("trusted", "public")
+        prev_label = TaskContextLabel(prev.get("integrity") or "trusted", prev.get("confidentiality") or "public")
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        stored_reason = f"reset by {reset_by}: {reason}"
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE mcp_clients SET integrity = 'trusted', confidentiality = 'public', "
+                "labels_updated_at = ?, labels_updated_reason = ?, updated_at = ? WHERE client_id = ?",
+                (now_utc, stored_reason, now_utc, client_id),
+            )
+            conn.commit()
+        return self.get_mcp_client(client_id), prev_label
 
     @staticmethod
     def _row_to_mcp_session(r: Any) -> dict[str, Any]:

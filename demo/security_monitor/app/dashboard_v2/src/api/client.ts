@@ -193,6 +193,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tools }),
     }),
+  resetMcpClientLabels: (clientId: string, reason: string) =>
+    request<unknown>(`${API_BASE}/mcp-clients/${encodeURIComponent(clientId)}/reset-labels`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
   getFleetSummary: () => request<FleetSummary>(`${API_BASE}/fleet/summary`),
   getAlerts: () => request<any[]>(`${API_BASE}/alerts`),
   getConfig: () => request<{ system_mode: string; provenance_enabled: boolean }>(`${API_BASE}/config`),

@@ -96,7 +96,8 @@ rules can stop that.
 | Route | What it does |
 |---|---|
 | `POST /api/governance/mcp-clients` | Create a client: `client_id`, `display_name`, `allowed_tools` (`mcp:<server>/<tool>`, each already approved in MCP-1), and its ceiling: `files` (workspace-relative patterns its path arguments may name), `private_files` (patterns whose files are secret data), `max_label` (the highest label its arguments may carry), `allow_sends_out` (whether a tool that sends data out may be allowed at all), `calls_per_minute`, optional `data_dir` (an absolute folder whose text files are the session's `input/`). Returns `bearer_token` **once**; only its SHA-256 is stored, and tokens are compared in constant time. |
-| `GET /api/governance/mcp-clients` | List clients with status, allowed tools, call and session counts (never the token or its hash). |
+| `GET /api/governance/mcp-clients` | List clients with status, allowed tools, current data labels, call and session counts (never the token or its hash). |
+| `POST /api/governance/mcp-clients/{id}/reset-labels` | Admin only, with a required `reason`. Reset the client's data labels back to `trusted, public` (and any live sessions of that client), recording who, when and why in the audit log and in each live session. |
 | `POST /api/governance/mcp-clients/{id}/revoke` | Revoke the token (the next request gets 401), stop the client's session tasks and kill their stdio servers. |
 
 Inventory kind: `mcp_client` ("Outside MCP clients").
@@ -171,27 +172,24 @@ The 2026-07-28 transport is stateless: there is no `initialize` handshake and no
    session task per client per conversation.
 2. Otherwise one session task per client per UTC clock hour.
 
-Why: labels must build up across the calls that belong together (a read of untrusted content
-followed by a send), and must never mix between clients. Unmodified clients send no
-conversation id, and an hour bounds how long one untrusted read keeps later sends behind an
-OK while keeping a long working session in one record.
+Why: conversation ids and UTC hours group the records (which session task and receipt each call belongs to). Unmodified clients send no conversation id, so an hour keeps a working session in one record.
 
 A session task is a normal governed task (history: "from MCP client <name>"; agent id
 `mcp_client:<id>`): its own workspace, boundary, data labels and signed receipt. Its sandbox
 holds an idle placeholder process (the agent shim in `session_holder` mode) so the session
 has a task cgroup, egress proxy and sensor for its stdio servers; the gateway calls the
 broker of that task. A session ends after 15 minutes idle, when its hour is over, at 4 hours,
-or when the client is revoked. A later session of the same group starts with the labels the
-earlier one ended with, so an ended session never clears Rule 1 or Rule 2. A session
-governance stopped (frozen or killed) is not restarted for that group. Two clients never
-share a session, labels, workspace or results.
+or when the client is revoked. A session governance stopped (frozen or killed) is not restarted
+for that group. Two clients never share a session, labels, workspace or results.
 
-**Limit.** Labels belong to a session. The client's own memory is outside our control: a
-client that deliberately starts a new conversation id, or waits for the next hour, starts a
-session with fresh labels even if its model still holds the untrusted content. Data rules
-that must hold across a client's whole use need that client to send no conversation id (one
-session per hour) and a low `max_label`; `allow_sends_out: false` removes sending tools
-from the client altogether.
+**Labels follow the client.** Integrity and confidentiality are kept as a high-water mark on
+the client itself, across all conversations and UTC hours, with no automatic expiry until an
+admin resets them (`POST /api/governance/mcp-clients/{id}/reset-labels`, with a required
+reason). Before each `tools/call`, the session task's labels are raised to at least the
+client's labels; after each `tools/call` (including refused calls), the client's labels are
+raised to the session task's labels under a per-client lock. A `sends_out` call is serialized
+per client and waits for any in-flight call of that client to finish before running its checks.
+The conversation id and UTC hour only group the records; they never lower a label.
 
 The receipt's `extra.mcp_client` lists the client, the grouping, every call with its verdict
 (`allowed`, `refused`, `waiting_for_approval`) and every OK with who decided it.

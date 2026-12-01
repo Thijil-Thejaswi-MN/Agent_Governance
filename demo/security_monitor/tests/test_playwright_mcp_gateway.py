@@ -163,6 +163,9 @@ def test_outside_mcp_client_inventory_history_and_decision_card(page: Page, gw_c
                 expect(cc.locator("[data-mcp-client-refused]")).to_have_text("1")
                 expect(cc.locator("[data-mcp-client-tools]")).to_contain_text("mcp:mailer/send_report")
                 expect(cc.locator("[data-mcp-client-tools]")).to_contain_text("mcp:notes/read_note")
+                expect(cc.locator("[data-mcp-client-integrity]")).to_have_text("untrusted")
+                expect(cc.locator("[data-mcp-client-confidentiality]")).to_have_text("public")
+                expect(cc.locator("#mcp-reset-labels-ide")).to_be_visible()
                 # The session task is not listed as one of our agents.
                 expect(page.locator('[data-agent="mcp_client:ide"]')).to_have_count(0)
                 assert banned_words_in(visible_text_outside_details(page), BANNED) == []
@@ -179,6 +182,19 @@ def test_outside_mcp_client_inventory_history_and_decision_card(page: Page, gw_c
                 assert banned_words_in(visible_text_outside_details(page), BANNED) == []
                 assert no_horizontal_scroll(page)
                 _shot(page, f"mcp2_history_{width}")
+
+            # Reset labels as admin in the console inventory (asks for reason).
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.goto(f"{gw_console.url}/dashboard/inventory")
+            cc = page.locator('[data-mcp-client-card="ide"]')
+            cc.locator("#mcp-reset-labels-ide").click()
+            cc.locator("#mcp-reset-reason-ide").fill("operator reviewed context")
+            cc.locator("#mcp-reset-confirm-ide").click()
+            expect(cc.locator("[data-mcp-client-integrity]")).to_have_text("trusted", timeout=15000)
+            expect(cc.locator("[data-mcp-client-confidentiality]")).to_have_text("public")
+            assert banned_words_in(visible_text_outside_details(page), BANNED) == []
+            assert no_horizontal_scroll(page)
+            _shot(page, "mcp2_inventory_reset_1440")
 
             # Revoked: the inventory says so.
             storage.revoke_mcp_client("ide")
