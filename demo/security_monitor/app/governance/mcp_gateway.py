@@ -14,16 +14,16 @@ Transport: MCP 2026-07-28 streamable HTTP, served by the official SDK
 ``initialize`` handshake and no ``Mcp-Session-Id``; each POST carries one request, and
 "state spanning requests MUST be referenced by an explicit identifier the client passes".
 
-Grouping calls into session tasks (one session task = one boundary, one set of data labels,
-one signed receipt):
+Grouping calls into session tasks (one session task = one boundary, one signed receipt):
   1. the client sends a conversation id: ``_meta["dev.agent-governance/conversationId"]`` on
      the request, or the ``X-Conversation-Id`` header -> one session per client per
      conversation;
   2. otherwise -> one session per client per UTC clock hour.
 A session ends after it has been idle for ``idle_s`` (or when its hour is over), when its
-client is revoked, or at its maximum age. A later session of the same group starts with the
-data labels the earlier one ended with, so ending a session never clears Rule 1 or Rule 2.
-A session governance stopped (frozen or killed) is not restarted for that group.
+client is revoked, or at its maximum age. Data labels (integrity and confidentiality) are stored
+as a high-water mark per client across all conversations and hours until an admin resets them;
+conversation ids and hours only group the session tasks and receipts. A session governance
+stopped (frozen or killed) is not restarted for that group.
 
 Each session task is launched like any task: an idle placeholder (``agent_shim`` in
 ``session_holder`` mode) holds the task's cgroup, Landlock/seccomp sandbox, egress proxy
@@ -211,6 +211,14 @@ def current_hour_key() -> str:
 
 
 @dataclass
+class _ClientGate:
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    inflight: int = 0
+    pending_sends_out: int = 0
+    sends_out_active: bool = False
+
+
+@dataclass
 class GatewaySession:
     client_id: str
     group_kind: str
@@ -222,6 +230,7 @@ class GatewaySession:
     inflight: int = 0
     ended: bool = False
     end_reason: str | None = None
+    picked_up_labels_step: bool = False
     thread: threading.Thread | None = None
     result: Any = None
     error: str | None = None
@@ -257,6 +266,7 @@ class MCPGateway:
         self._lock = threading.Lock()
         self._sessions: dict[tuple[str, str, str], GatewaySession] = {}
         self._group_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        self._client_gates: dict[str, _ClientGate] = {}
         self._rate: dict[str, collections.deque] = {}
         self._sweeper: threading.Thread | None = None
         self._stop = threading.Event()
@@ -311,12 +321,18 @@ class MCPGateway:
                 continue
         return out
 
-    def _previous_labels(self, client_id: str, kind: str, key: str) -> tuple[str, str] | None:
-        prev = [s for s in self.storage.list_mcp_client_sessions(client_id)
-                if s["group_kind"] == kind and s["group_key"] == key]
-        if not prev:
-            return None
-        return self.storage.get_task_context_label(prev[-1]["task_id"])
+    def _client_gate(self, client_id: str) -> _ClientGate:
+        with self._lock:
+            return self._client_gates.setdefault(client_id, _ClientGate())
+
+    def _is_sends_out(self, server_id: str, tool: str) -> bool:
+        from .mcp_tools import approved_tool
+
+        rec = self.storage.get_mcp_server(server_id)
+        if not rec:
+            return False
+        t = approved_tool(rec, tool)
+        return bool(t and t.get("sends_out"))
 
     def _stopped_group(self, client_id: str, kind: str, key: str) -> dict[str, Any] | None:
         for s in self.storage.list_mcp_client_sessions(client_id):
@@ -359,7 +375,6 @@ class MCPGateway:
 
         cid = client["client_id"]
         task_id = f"task_{uuid.uuid4().hex[:12]}"
-        prev = self._previous_labels(cid, kind, key)
         inputs = self._data_inputs(client)
         import fnmatch
 
@@ -442,13 +457,6 @@ class MCPGateway:
         broker.flow_wait_mode = "retry"
         broker.flow_retry_wait_s = self.approval_wait_s
         broker.mcp_call_cap_s = self.call_cap_s
-        if prev is not None:
-            integ, conf = prev
-            self.storage.update_task_context_label(task_id, integrity=integ, confidentiality=conf)
-            if integ == "untrusted" or conf != "public":
-                self.storage.record_task_step(task_id, kind="phase", layer="gateway", verdict="ALLOW",
-                                              summary=f"Data labels carried over from the earlier session of this "
-                                                      f"{kind}: {integ}, {conf}", detail="", source_label="enforced")
         self.storage.update_mcp_client_session(task_id, status="active")
         return sess
 
@@ -457,18 +465,79 @@ class MCPGateway:
         """One tools/call, through the broker of the session task (MCP-1 checks unchanged)."""
         from .mcp_tools import function_name
 
+        cid = client["client_id"]
         sess = self.session_for(client, kind, key)
-        with sess.lock:
-            if sess.ended:
-                raise PermissionError("the session ended; retry the call")
-            sess.inflight += 1
-            sess.last_used = time.monotonic()
+        is_send = self._is_sends_out(server_id, tool)
+        gate = self._client_gate(cid)
+        fn = function_name(server_id, tool)
+
+        with gate.cond:
+            if is_send:
+                # Serialize sends_out calls per client and wait for any in-flight call of this
+                # client so checks never run against stale client labels.
+                gate.pending_sends_out += 1
+                try:
+                    while gate.sends_out_active or gate.inflight > 0:
+                        gate.cond.wait()
+                finally:
+                    gate.pending_sends_out -= 1
+                gate.sends_out_active = True
+            else:
+                while gate.pending_sends_out > 0:
+                    gate.cond.wait()
+
+            try:
+                c_integ, c_conf = self.storage.get_mcp_client_labels(cid)
+                before_integ, before_conf = self.storage.get_task_context_label(sess.task_id)
+                after_integ, after_conf = self.storage.update_task_context_label(
+                    sess.task_id, integrity=c_integ, confidentiality=c_conf
+                )
+                if (c_integ == "untrusted" or c_conf != "public") and not sess.picked_up_labels_step and (
+                    before_integ, before_conf
+                ) != (after_integ, after_conf):
+                    sess.picked_up_labels_step = True
+                    fresh_client = self.storage.get_mcp_client(cid) or client
+                    self.storage.record_task_step(
+                        sess.task_id,
+                        kind="phase",
+                        layer="gateway",
+                        verdict="ALLOW",
+                        summary=f"Data labels from this client's other sessions: {after_integ}, {after_conf}",
+                        detail=str(fresh_client.get("labels_updated_reason") or ""),
+                        source_label="enforced",
+                    )
+                with sess.lock:
+                    if sess.ended:
+                        raise PermissionError("the session ended; retry the call")
+                    sess.inflight += 1
+                    sess.last_used = time.monotonic()
+                gate.inflight += 1
+            except Exception:
+                if is_send:
+                    gate.sends_out_active = False
+                    gate.cond.notify_all()
+                raise
+
         refused = True
         try:
-            out = sess.broker.call_mcp_tool(sess.launcher.live["token"], function_name(server_id, tool), arguments)
+            out = sess.broker.call_mcp_tool(sess.launcher.live["token"], fn, arguments)
             refused = False
             return out
         finally:
+            with gate.cond:
+                try:
+                    t_integ, t_conf = self.storage.get_task_context_label(sess.task_id)
+                    self.storage.raise_mcp_client_labels(
+                        cid,
+                        integrity=t_integ,
+                        confidentiality=t_conf,
+                        reason=f"{fn} in {sess.group_kind} {sess.group_key}",
+                    )
+                finally:
+                    gate.inflight -= 1
+                    if is_send:
+                        gate.sends_out_active = False
+                    gate.cond.notify_all()
             with sess.lock:
                 sess.inflight -= 1
                 sess.last_used = time.monotonic()
@@ -476,6 +545,76 @@ class MCPGateway:
                 self.storage.update_mcp_client_session(sess.task_id, call=True, refused=refused)
             except Exception:
                 pass
+
+    def reset_client_labels(
+        self, client_id: str, *, reason: str, reset_by: str
+    ) -> tuple[dict[str, Any], str, int] | None:
+        """Admin-only reset of the client's labels and each live session task's labels."""
+        from .models import EventSource, EventVerdict, GovernanceEvent, RiskTier, TaskAction
+
+        gate = self._client_gate(client_id)
+        now_utc = _now_iso()
+        with gate.cond:
+            updated, prev = self.storage.reset_mcp_client_labels(client_id, reason=reason, reset_by=reset_by)
+            if updated is None:
+                return None
+            live = self.live_sessions(client_id)
+            details_base = {
+                "client_id": client_id,
+                "reset_by": reset_by,
+                "reason": reason,
+                "reset_at": now_utc,
+                "previous_labels": {"integrity": prev.integrity, "confidentiality": prev.confidentiality},
+                "labels": {"integrity": "trusted", "confidentiality": "public"},
+            }
+            for s in live:
+                self.storage.reset_task_context_label(s.task_id)
+                with s.lock:
+                    s.picked_up_labels_step = False
+                self.storage.record_event(GovernanceEvent(
+                    event_id=f"evt_mcp_reset_{uuid.uuid4().hex[:12]}",
+                    timestamp=now_utc,
+                    source=EventSource.TOOL_BROKER,
+                    task_id=s.task_id,
+                    agent_id=f"mcp_client:{client_id}",
+                    pid=None,
+                    kind="mcp_client_labels_reset",
+                    target=f"mcp_client:{client_id}",
+                    details=dict(details_base),
+                    verdict=EventVerdict.INSIDE,
+                    risk_tier=RiskTier.LOW,
+                    action_taken=TaskAction.ALLOW,
+                    prevented=False,
+                    rule_matched=f"admin {reset_by} reset labels: {reason}",
+                    boundary_version=None,
+                ))
+                self.storage.record_task_step(
+                    s.task_id,
+                    kind="phase",
+                    layer="gateway",
+                    verdict="ALLOW",
+                    summary=f"Data labels reset by {reset_by}: {reason}",
+                    detail=f"Previous labels: {prev.integrity}, {prev.confidentiality}",
+                    source_label="enforced",
+                )
+            self.storage.record_event(GovernanceEvent(
+                event_id=f"evt_mcp_reset_{uuid.uuid4().hex[:12]}",
+                timestamp=now_utc,
+                source=EventSource.TOOL_BROKER,
+                task_id=None,
+                agent_id=f"mcp_client:{client_id}",
+                pid=None,
+                kind="mcp_client_labels_reset",
+                target=f"mcp_client:{client_id}",
+                details={**details_base, "live_sessions_reset": [s.task_id for s in live]},
+                verdict=EventVerdict.INSIDE,
+                risk_tier=RiskTier.LOW,
+                action_taken=TaskAction.ALLOW,
+                prevented=False,
+                rule_matched=f"admin {reset_by} reset labels: {reason}",
+                boundary_version=None,
+            ))
+            return updated, str(updated.get("labels_updated_at") or now_utc), len(live)
 
     def end(self, sess: GatewaySession, reason: str, wait_s: float = 0.0) -> None:
         with sess.lock:
@@ -635,7 +774,17 @@ def session_record(storage: GovernanceStorage, task_id: str, session: dict[str, 
     person's decisions on the data rules (approvals)."""
     storage.flush(task_id)
     calls = []
+    label_resets = []
     for e in storage.get_events_for_task(task_id):
+        if e.kind == "mcp_client_labels_reset":
+            d = e.details or {}
+            label_resets.append({
+                "timestamp": e.timestamp,
+                "reset_by": d.get("reset_by"),
+                "reason": d.get("reason"),
+                "previous_labels": d.get("previous_labels"),
+            })
+            continue
         if e.kind != "mcp_tool_call":
             continue
         d = e.details or {}
@@ -651,11 +800,23 @@ def session_record(storage: GovernanceStorage, task_id: str, session: dict[str, 
                           "status": getattr(r.status, "value", str(r.status)), "decided_by": r.resolved_by,
                           "decided_at": r.resolved_at, "used": int(r.used_count or 0),
                           "note": r.reason if r.reason != r.justification else None})
+    integ, conf = storage.get_task_context_label(task_id)
+    carried_labels = None
+    prefix = "Data labels from this client's other sessions: "
+    for step in storage.get_task_steps(task_id):
+        summary = str(step.get("summary") or "")
+        if step.get("layer") == "gateway" and summary.startswith(prefix):
+            parts = [p.strip() for p in summary[len(prefix):].split(",", 1)]
+            if len(parts) == 2:
+                carried_labels = {"integrity": parts[0], "confidentiality": parts[1]}
     row = storage.get_mcp_client_session(task_id) or {}
     return {
         **{k: session.get(k) for k in ("client_id", "display_name", "group_kind", "group_key")},
         "grouping": "conversation id sent by the client" if session.get("group_kind") == "conversation"
         else "one session per client per UTC hour (no conversation id sent)",
+        "labels": {"integrity": integ, "confidentiality": conf},
+        "carried_labels": carried_labels,
+        "label_resets": label_resets,
         "calls": calls,
         "approvals": approvals,
         "started_at": row.get("started_at"),

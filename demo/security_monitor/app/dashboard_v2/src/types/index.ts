@@ -706,6 +706,10 @@ export interface McpClientMeta {
   max_label: string;
   allow_sends_out: boolean;
   calls_per_minute: number;
+  integrity?: 'trusted' | 'untrusted' | string;
+  confidentiality?: 'public' | 'internal' | 'secret' | string;
+  labels_updated_at?: string | null;
+  labels_updated_reason?: string | null;
   revoked: boolean;
   revoked_at?: string | null;
   calls: number;

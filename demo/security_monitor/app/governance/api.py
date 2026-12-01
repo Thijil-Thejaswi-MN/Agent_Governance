@@ -1782,6 +1782,10 @@ class MCPClientCreateRequest(BaseModel):
     data_dir: str | None = None
 
 
+class MCPClientResetLabelsRequest(BaseModel):
+    reason: str
+
+
 def _mcp_client_view(storage: Any, rec: dict[str, Any]) -> dict[str, Any]:
     from .mcp_gateway import get_gateway
 
@@ -1792,6 +1796,10 @@ def _mcp_client_view(storage: Any, rec: dict[str, Any]) -> dict[str, Any]:
         "kind": "mcp_client",
         "endpoint": f"/mcp/{rec['client_id']}",
         "status": "revoked" if rec.get("revoked") else "active",
+        "labels": {
+            "integrity": rec.get("integrity") or "trusted",
+            "confidentiality": rec.get("confidentiality") or "public",
+        },
         "calls": sum(int(s["calls"]) for s in sessions),
         "refused_calls": sum(int(s["refused"]) for s in sessions),
         "sessions": len(sessions),
@@ -1833,6 +1841,32 @@ def revoke_mcp_client_route(client_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"MCP client '{client_id}' not found.")
     ended = get_gateway(storage).end_client(client_id, "client_revoked")
     return {**_mcp_client_view(storage, rec), "sessions_ended": ended}
+
+
+@governance_router.post("/mcp-clients/{client_id}/reset-labels")
+@governance_router.post("/mcp/clients/{client_id}/reset-labels")
+def reset_mcp_client_labels_route(
+    client_id: str,
+    payload: MCPClientResetLabelsRequest,
+    user: UserSession = Depends(_require_mcp_admin),
+) -> dict[str, Any]:
+    from .mcp_gateway import get_gateway
+
+    reason = str(payload.reason or "").strip()[:500]
+    if not reason:
+        raise HTTPException(status_code=422, detail="reason is required")
+    storage = get_storage()
+    result = get_gateway(storage).reset_client_labels(client_id, reason=reason, reset_by=user.name)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"MCP client '{client_id}' not found.")
+    rec, reset_at, sessions_reset = result
+    return {
+        **_mcp_client_view(storage, rec),
+        "reset_by": user.name,
+        "reset_at": reset_at,
+        "reason": reason,
+        "sessions_reset": sessions_reset,
+    }
 
 
 @governance_router.get("/alerts")
