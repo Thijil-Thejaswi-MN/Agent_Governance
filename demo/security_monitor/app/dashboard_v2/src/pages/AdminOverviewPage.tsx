@@ -44,8 +44,11 @@ export const AdminOverviewPage: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
+    let fastBusy = false;
     let slowBusy = false;
     const load = async () => {
+      if (fastBusy) return;
+      fastBusy = true;
       const t = Date.now();
       try {
         const since = new Date(Math.min(startOfLocalDay(t), t - 24 * 3600_000)).toISOString();
@@ -64,6 +67,8 @@ export const AdminOverviewPage: React.FC = () => {
       } catch (err: any) {
         if (mounted) setError(err?.message || 'Could not load the overview.');
         return;
+      } finally {
+        fastBusy = false;
       }
       if (slowBusy) return;
       slowBusy = true;

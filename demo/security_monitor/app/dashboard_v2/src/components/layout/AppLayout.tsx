@@ -43,7 +43,10 @@ export const AppLayout: React.FC = () => {
   useEffect(() => {
     if (!pollCounts) return;
     let mounted = true;
+    let countsBusy = false;
     const fetchCounts = async () => {
+      if (countsBusy) return;
+      countsBusy = true;
       try {
         const [pendingRes, tasksRes] = await Promise.allSettled([
           api.getPendingGroups(),
@@ -59,6 +62,8 @@ export const AppLayout: React.FC = () => {
         }
       } catch {
         // quiet error on unauth or network error
+      } finally {
+        countsBusy = false;
       }
     };
 

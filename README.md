@@ -335,6 +335,14 @@ python scripts/verify_receipt.py "$RECEIPTS_DIR/<task_id>.json"
 
 ## Quick start
 
+### Fresh clone (Ubuntu 24.04 / WSL2)
+
+```bash
+git clone <repo-url> ~/Agent_Governance && cd ~/Agent_Governance && bash scripts/setup_dev.sh
+```
+
+The script checks kernel/Landlock/BTF/toolchain prerequisites, creates `.venv` (or reuses an existing venv path passed as `$1`), installs Python requirements, builds the OS helpers and eBPF loader (when `clang` + `libbpf` are available), builds the console, runs a short smoke test, and prints any remaining `sudo` steps (`apt` packages or `setcap` on `ebpf_sensor`).
+
 ### WSL2 / Linux: OS layer, launcher and tests
 
 Clone onto the WSL ext4 filesystem (for example `~/Agent_Governance`), not onto `/mnt/c`.
