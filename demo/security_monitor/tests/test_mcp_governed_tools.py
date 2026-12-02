@@ -774,7 +774,8 @@ def test_freeze_kills_the_stdio_server_and_nothing_is_left(tmp_path: Path) -> No
     steps = [{"tool": "mcp__notes__list_notes", "args": {"folder": "input/notes"}},
              {"tool": "run_command", "args": {"command": "sleep 30"}}, {"final": "done"}]
     res = run_task(storage, tmp_path, steps, ["mcp:notes/list_notes", "run_command"],
-                   inputs={"input/notes/a.txt": "A"}, files_read=["input/notes/*"], launcher_box=box)
+                   inputs={"input/notes/a.txt": "A"}, files_read=["input/notes/*"],
+                   test_hooks={"incident_response": False}, launcher_box=box)
     t.join(timeout=5)
     assert seen.get("pids"), seen
     assert seen["after"] == [] and seen["alive"] == [], seen

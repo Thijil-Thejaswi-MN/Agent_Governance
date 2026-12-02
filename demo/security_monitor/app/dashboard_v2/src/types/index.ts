@@ -5,6 +5,120 @@ export type EventVerdict = 'INSIDE' | 'OUTSIDE' | 'AMBIGUOUS' | 'UNATTRIBUTED';
 export type RiskTier = 'LOW' | 'MEDIUM' | 'HIGH';
 export type ExpansionStatus = 'PENDING' | 'APPROVED' | 'DENIED' | 'AUTO_APPROVED' | 'REVOKED';
 
+export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical';
+export type IncidentStatus = 'open' | 'acknowledged' | 'contained' | 'resolved' | 'false_positive';
+export type IncidentResponseLevel = 'observe' | 'restrict' | 'freeze' | 'terminate';
+export type IncidentSubjectKind = 'task_tree' | 'mcp_client' | 'outside_caller' | 'outside_agent';
+
+export interface OpenIncidentSummary {
+  incident_id: string;
+  title: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  response_level: IncidentResponseLevel;
+  subject_kind: IncidentSubjectKind;
+  subject_id: string;
+  subject_key: string;
+  fail_closed: boolean;
+  freeze_reason?: string | null;
+  origin_task_id?: string | null;
+  trigger_to_frozen_ms?: number | null;
+}
+
+export interface IncidentCase extends OpenIncidentSummary {
+  assignee?: string | null;
+  opened_at: string;
+  acknowledged_at?: string | null;
+  contained_at?: string | null;
+  resolved_at?: string | null;
+  updated_at?: string;
+  policy_version: number;
+}
+
+export interface IncidentTimelineEntry {
+  entry_id: string;
+  incident_id: string;
+  timestamp: string;
+  kind: 'event' | 'auto_action' | 'human_action' | 'note' | 'evidence' | string;
+  actor: string;
+  event_id?: string | null;
+  task_id?: string | null;
+  summary: string;
+  details?: Record<string, any>;
+}
+
+export interface IncidentEvidenceProcess {
+  pid: number;
+  exe?: string | null;
+  cmdline?: string | null;
+}
+
+export interface IncidentEvidenceTask {
+  task_id: string;
+  agent_id: string;
+  cgroup?: string | null;
+  memory_current?: number | null;
+  pids_current?: number | null;
+  processes: IncidentEvidenceProcess[];
+  last_events: Array<{
+    event_id: string;
+    timestamp: string;
+    source: string;
+    kind: string;
+    target: string;
+    verdict: string;
+    rule_matched?: string | null;
+  }>;
+}
+
+export interface IncidentCaseDetail {
+  incident: IncidentCase;
+  timeline: IncidentTimelineEntry[];
+  evidence: IncidentEvidenceTask[];
+  subject: {
+    kind: IncidentSubjectKind;
+    id: string;
+    key: string;
+    tasks?: Array<{
+      task_id: string;
+      agent_id: string;
+      parent_task_id?: string | null;
+      root_task_id?: string | null;
+      depth?: number;
+      status: string;
+      frozen?: boolean;
+    }>;
+    client?: Record<string, any> | null;
+    sessions?: Array<Record<string, any>>;
+    caller?: Record<string, any> | null;
+    agent?: Record<string, any> | null;
+  };
+  can_operate: boolean;
+  can_lower_response: boolean;
+  can_resume: boolean;
+}
+
+export interface IncidentPolicyRule {
+  rule_id: string;
+  description?: string;
+  trigger: string;
+  severity: IncidentSeverity;
+  level: IncidentResponseLevel;
+  threshold?: number;
+  window_s?: number;
+  restrict_mcp_server?: boolean;
+  enabled: boolean;
+}
+
+export interface IncidentPolicyRecord {
+  version: number;
+  updated_at: string;
+  updated_by: string;
+  reason?: string | null;
+  policy: { rules: IncidentPolicyRule[] };
+  can_edit?: boolean;
+}
+
 export interface TaskRecord {
   owner?: string | null;
   team?: string | null;
@@ -43,6 +157,8 @@ export interface TaskRecord {
   // MCP-2: a governed session task of an outside MCP client
   mcp_client_id?: string | null;
   mcp_client_name?: string | null;
+  open_incident?: OpenIncidentSummary | null;
+  incidents?: string[];
 }
 
 export interface TaskBoundary {

@@ -421,7 +421,11 @@ def verify_chain_tokens(
 
     # 4. Control plane check: verify no task in chain is frozen, stopped or ended
     if storage is not None:
-        for p in decoded_payloads:
+        for tok, p in zip(tokens, decoded_payloads):
+            if hasattr(storage, "is_delegation_token_revoked") and storage.is_delegation_token_revoked(
+                compute_token_hash(tok)
+            ):
+                return False, f"Delegation token for task {p.get('task')} has been revoked"
             tid = p.get("task")
             if not tid:
                 continue

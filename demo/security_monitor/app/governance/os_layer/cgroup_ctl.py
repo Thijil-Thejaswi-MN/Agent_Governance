@@ -148,6 +148,27 @@ def freeze(cgroup_path: str, unit_name: str | None = None, timeout: float = 5.0)
     raise RuntimeError("; ".join(errors))
 
 
+def thaw(cgroup_path: str, unit_name: str | None = None, timeout: float = 5.0) -> str:
+    """Thaws a frozen task cgroup (writes 0 to cgroup.freeze, or systemctl --user thaw)."""
+    errors = []
+    try:
+        (cgroup_dir(cgroup_path) / "cgroup.freeze").write_text("0")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not is_frozen(cgroup_path) or not cgroup_pids(cgroup_path):
+                return "cgroup.freeze=0"
+            time.sleep(0.02)
+        errors.append("cgroup.freeze=0 written but cgroup.events still reports frozen")
+    except OSError as e:
+        errors.append(f"cgroup.freeze=0: {e}")
+    if unit_name:
+        r = subprocess.run(["systemctl", "--user", "thaw", f"{unit_name}.scope"], capture_output=True, text=True)
+        if r.returncode == 0:
+            return "systemctl --user thaw"
+        errors.append(f"systemctl thaw: {r.stderr.strip()}")
+    raise RuntimeError("; ".join(errors))
+
+
 def kill_all(cgroup_path: str, unit_name: str | None = None, timeout: float = 5.0) -> str:
     """SIGKILLs every process in the task cgroup (works on frozen cgroups)."""
     method = "cgroup.kill"

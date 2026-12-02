@@ -646,6 +646,34 @@ class EgressProxyServer:
                     await self._drain_and_close(writer)
                     return
 
+                if task_id:
+                    from .incident_response import is_task_restricted
+                    is_rest, rest_why = is_task_restricted(self.storage, task_id)
+                    if is_rest:
+                        restricted_reason = f"Task tree restricted by {rest_why} (network egress refused, no OK possible)"
+                        self._record_proxy_event(
+                            task_id=task_id,
+                            agent_id=agent_id,
+                            target=target_formatted,
+                            verdict=EventVerdict.OUTSIDE,
+                            risk_tier=RiskTier.HIGH,
+                            prevented=True,
+                            rule_matched=restricted_reason,
+                            boundary_version=boundary.version if boundary else None,
+                            details={
+                                "method": method,
+                                "dst_host": dst_host,
+                                "dst_port": dst_port,
+                                "restricted": True,
+                                "rule_matched": restricted_reason,
+                                "action_taken": TaskAction.BLOCK_ACTION.value,
+                            },
+                        )
+                        msg_bytes = f"Governance Proxy: {restricted_reason}\r\n".encode("utf-8", "replace")
+                        writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n" + msg_bytes)
+                        await self._drain_and_close(writer)
+                        return
+
                 # 3. Evaluate destination host and port against scoped A2A grant OR task boundary
                 if scoped_egress is not None:
                     import ipaddress

@@ -173,7 +173,63 @@ export const api = {
   },
 
   getRawReceiptUrl: (taskId: string) => `${API_BASE}/tasks/${taskId}/receipt/raw`,
-  getIncidents: () => request<{ incidents: Incident[]; total: number; can_make_rule: boolean }>(`${API_BASE}/incidents`),
+  getIncidents: (filters?: { status?: string; severity?: string; subject_kind?: string; assignee?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (filters?.status) params.append('status', filters.status);
+    if (filters?.severity) params.append('severity', filters.severity);
+    if (filters?.subject_kind) params.append('subject_kind', filters.subject_kind);
+    if (filters?.assignee) params.append('assignee', filters.assignee);
+    if (filters?.limit) params.append('limit', String(filters.limit));
+    const qs = params.toString();
+    return request<{
+      incidents: Incident[];
+      total: number;
+      can_make_rule: boolean;
+      cases: import('../types').IncidentCase[];
+      cases_total: number;
+      can_operate: boolean;
+      can_lower_response: boolean;
+      can_manage_policy: boolean;
+    }>(`${API_BASE}/incidents${qs ? `?${qs}` : ''}`);
+  },
+  getBlockedActions: (limit: number = 200) =>
+    request<{ incidents: Incident[]; total: number; can_make_rule: boolean }>(
+      `${API_BASE}/incidents/blocked-actions?limit=${limit}`
+    ),
+  getIncidentCase: (incidentId: string) =>
+    request<import('../types').IncidentCaseDetail>(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`),
+  acknowledgeIncident: (incidentId: string, reason?: string) =>
+    request<{ incident: import('../types').IncidentCase }>(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/acknowledge`,
+      { method: 'POST', body: JSON.stringify({ reason: reason || null }) }
+    ),
+  assignIncident: (incidentId: string, assignee: string) =>
+    request<{ incident: import('../types').IncidentCase }>(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/assign`,
+      { method: 'POST', body: JSON.stringify({ assignee }) }
+    ),
+  addIncidentNote: (incidentId: string, text: string) =>
+    request<{ entry: import('../types').IncidentTimelineEntry }>(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/note`,
+      { method: 'POST', body: JSON.stringify({ text }) }
+    ),
+  setIncidentStatus: (incidentId: string, status: import('../types').IncidentStatus, reason?: string) =>
+    request<{ incident: import('../types').IncidentCase }>(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/status`,
+      { method: 'POST', body: JSON.stringify({ status, reason: reason || null }) }
+    ),
+  setIncidentResponse: (incidentId: string, level: import('../types').IncidentResponseLevel, reason: string) =>
+    request<{ incident: import('../types').IncidentCase }>(
+      `${API_BASE}/incidents/${encodeURIComponent(incidentId)}/response`,
+      { method: 'POST', body: JSON.stringify({ level, reason }) }
+    ),
+  getIncidentPolicy: () =>
+    request<import('../types').IncidentPolicyRecord>(`${API_BASE}/incidents/policy`),
+  updateIncidentPolicy: (policy: { rules: import('../types').IncidentPolicyRule[] }, reason: string) =>
+    request<import('../types').IncidentPolicyRecord>(`${API_BASE}/incidents/policy`, {
+      method: 'PUT',
+      body: JSON.stringify({ policy, reason }),
+    }),
   getIncident: (taskId: string, incidentId: string) =>
     request<IncidentDetail>(`${API_BASE}/incidents/${encodeURIComponent(taskId)}/${encodeURIComponent(incidentId)}`),
   getTaskReport: (taskId: string) => request<TaskReport>(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/report`),

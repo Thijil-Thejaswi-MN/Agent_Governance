@@ -65,6 +65,8 @@ def test_kernel_preset_playwright(page: Page, kernel_console_server, tmp_path: P
 
     # Screenshot 2: Incidents page
     page.goto(f"{console_server.url}/dashboard/incidents")
+    # INC-1a: "Incidents" (grouped cases) is now the default tab; the blocked-action list is its own tab.
+    page.locator("#tab-blocked-actions").click()
     expect(page.locator("h1")).to_contain_text("blocked action")
     incident_item = page.locator(f'li[data-incident*="{task_id}"]')
     expect(incident_item).to_be_visible(timeout=10000)

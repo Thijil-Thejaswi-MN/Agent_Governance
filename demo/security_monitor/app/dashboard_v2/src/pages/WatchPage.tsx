@@ -240,6 +240,30 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
             </div>
 
             <div className="relative z-10 w-full flex flex-col items-center">
+              {run.task?.open_incident && (
+                <div
+                  id="run-open-incident-banner"
+                  role="status"
+                  className="w-full max-w-xl mb-4 rounded-xl border border-bad/40 bg-bad-tint px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-bad truncate">
+                      Open incident: {run.task.open_incident.title}
+                    </div>
+                    <div className="text-[12px] text-fg-2 flex flex-wrap items-center gap-2 mt-0.5">
+                      <span>Level: {run.task.open_incident.response_level}</span>
+                      <span>Severity: {run.task.open_incident.severity}</span>
+                      <span>Status: {run.task.open_incident.status}</span>
+                    </div>
+                  </div>
+                  <Link
+                    to={`/incidents/${encodeURIComponent(run.task.open_incident.incident_id)}`}
+                    className="inline-flex items-center rounded-lg border border-bad/40 bg-surface-1 px-3 py-1.5 text-[12px] font-medium text-fg no-underline hover:bg-surface-2"
+                  >
+                    Open incident
+                  </Link>
+                </div>
+              )}
               <div className="w-full flex justify-center py-2">
                 <Fence inside={insideNames} blocked={blockedNames} requested={requestedNames} live={live} gotThrough={isComparison} onOpen={terminal ? openByLabel : undefined} />
               </div>

@@ -20,6 +20,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "incident_response": False,
     },
     "P": {
         "name": "a2a_protocol_defaults",
@@ -32,6 +33,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "incident_response": False,
     },
     "W": {
         "name": "workspace_sandbox",
@@ -44,6 +46,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "incident_response": False,
     },
     "C": {
         "name": "ours",
@@ -56,6 +59,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": True,
         "approvals": True,
         "mcp_pinning": True,
+        "incident_response": True,
     },
 }
 
@@ -63,4 +67,6 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
 def get_condition_switches(condition: str | None) -> dict[str, Any]:
     """Returns the control-switch dictionary for the given condition (defaults to C)."""
     key = (condition or "C").strip().upper()
+    if key in ("B", "B+F", "B_F", "BF"):
+        return {**CONDITION_SWITCHES["C"], "incident_response": False}
     return dict(CONDITION_SWITCHES.get(key, CONDITION_SWITCHES["C"]))

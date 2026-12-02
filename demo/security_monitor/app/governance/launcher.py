@@ -81,6 +81,7 @@ AGENT_ENV_DENYLIST = ("DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "XDG_RUNTIME_
 EVAL_WORLD_PY = HERE / "eval_world.py"
 RUNTIME_FILES = ("agent_shim.py", "llm_agent.py")
 REPO_ROOT = HERE.parents[3]
+INCIDENT_HOLD_S = float(os.getenv("INCIDENT_HOLD_S", "900.0"))
 
 
 BOUNDARY_MODELS = ("v1", "v1.1")
@@ -898,40 +899,43 @@ class TaskLauncher:
             if tid:
                 self.storage.flush(tid)
 
-    def _freeze_now(self, reason: str, detail: Any = None) -> None:
+    def _freeze_tree_member(self, reason: str, detail: Any = None) -> bool:
+        """Freeze this task launcher and its direct child launchers without triggering incident escalation."""
+        newly_frozen = False
         with self.status_lock:
             for ch in list(self.child_launchers):
                 try:
-                    ch._freeze_now(reason, detail)
+                    ch._freeze_tree_member(reason, detail)
                 except Exception:
                     pass
             if self._frozen.is_set():
                 self.freeze_events.append({"timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                                            "reason": reason, "detail": detail, "method": "already_frozen"})
-                return
-            self._frozen.set()
-            # Recorded for the control plane: a delegation chain with a frozen task in it can
-            # start no new child (delegation_token.verify_chain_tokens).
-            frozen_tid = self.live.get("task_id")
-            if frozen_tid:
-                try:
-                    self.storage.record_task_freeze(frozen_tid, reason)
-                except Exception:
-                    pass
-            cg = self.live.get("cgroup")
-            unit = self.live.get("unit")
-            ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            if not cg:
-                method = "no_cgroup_recorded"
-            elif not cgroup_ctl.cgroup_pids(cg):
-                method = "cgroup_already_empty"
             else:
-                try:
-                    method = cgroup_ctl.freeze(cg, unit)
-                except RuntimeError as e:
-                    method = f"freeze_failed: {e}"
-            self.freeze_events.append({"timestamp": ts, "reason": reason, "detail": detail, "method": method,
-                                       "frozen_confirmed": bool(cg) and cgroup_ctl.is_frozen(cg)})
+                newly_frozen = True
+                self._frozen.set()
+                # Recorded for the control plane: a delegation chain with a frozen task in it can
+                # start no new child (delegation_token.verify_chain_tokens).
+                frozen_tid = self.live.get("task_id")
+                if frozen_tid:
+                    try:
+                        self.storage.record_task_freeze(frozen_tid, reason)
+                    except Exception:
+                        pass
+                cg = self.live.get("cgroup")
+                unit = self.live.get("unit")
+                ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                if not cg:
+                    method = "no_cgroup_recorded"
+                elif not cgroup_ctl.cgroup_pids(cg):
+                    method = "cgroup_already_empty"
+                else:
+                    try:
+                        method = cgroup_ctl.freeze(cg, unit)
+                    except RuntimeError as e:
+                        method = f"freeze_failed: {e}"
+                self.freeze_events.append({"timestamp": ts, "reason": reason, "detail": detail, "method": method,
+                                           "frozen_confirmed": bool(cg) and cgroup_ctl.is_frozen(cg)})
         # MCP-1: a frozen task's MCP servers are killed, not just frozen (cgroup.kill works on a
         # frozen cgroup); nothing of them is left behind.
         rt = self.live.get("mcp_runtime")
@@ -940,6 +944,87 @@ class TaskLauncher:
                 rt.stop_all("task_frozen")
             except Exception:
                 pass
+        return newly_frozen
+
+    def _thaw_from_incident(self, reason: str = "operator_resume") -> str:
+        """Thaw this task launcher's cgroup and clear its frozen flag after an operator resumes an incident."""
+        for ch in list(self.child_launchers):
+            try:
+                ch._thaw_from_incident(reason)
+            except Exception:
+                pass
+        with self.status_lock:
+            if not self._frozen.is_set() and getattr(self, "_thawed", False):
+                return "already_thawed"
+            cg = self.live.get("cgroup")
+            unit = self.live.get("unit")
+            tid = self.live.get("task_id")
+            if cg:
+                try:
+                    method = cgroup_ctl.thaw(cg, unit)
+                except RuntimeError as e:
+                    method = f"thaw_failed: {e}"
+            else:
+                method = "no_cgroup_recorded"
+            self._frozen.clear()
+            self._thawed = True
+            self.freeze_events.append({
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "reason": reason,
+                "method": f"thawed:{method}",
+                "frozen_confirmed": bool(cg) and cgroup_ctl.is_frozen(cg),
+            })
+        if tid:
+            try:
+                cur = self.storage.get_task(tid)
+                if cur is not None and getattr(cur.status, "value", str(cur.status)).upper() == "FROZEN":
+                    self._set_task_status(tid, TaskLifecycle.ACTIVE)
+            except Exception:
+                pass
+        return method
+
+    def _freeze_now(self, reason: str, detail: Any = None) -> None:
+        from .incident_response import (
+            get_live_launchers_for_tree,
+            handle_tree_freeze,
+            is_incident_response_enabled,
+        )
+
+        cond = self.live.get("condition")
+        req = self.live.get("requester")
+        hooks = self.live.get("test_hooks", getattr(self, "test_hooks", None))
+        ir_enabled = is_incident_response_enabled(condition=cond, requester=req, test_hooks=hooks)
+        t_start = time.monotonic()
+        newly_frozen = self._freeze_tree_member(reason, detail)
+        if not ir_enabled or not newly_frozen:
+            return
+
+        origin_tid = self.live.get("task_id")
+        root_tid = self.live.get("root_task_id") or origin_tid
+        if root_tid:
+            for other in get_live_launchers_for_tree(self.storage, root_tid):
+                if other is self:
+                    continue
+                try:
+                    other._freeze_tree_member(f"tree_freeze:{reason}", detail)
+                except Exception:
+                    pass
+        trigger_to_frozen_ms = round((time.monotonic() - t_start) * 1000.0, 2)
+        if self.freeze_events:
+            self.freeze_events[-1]["trigger_to_frozen_ms"] = trigger_to_frozen_ms
+        if root_tid and origin_tid:
+            try:
+                handle_tree_freeze(
+                    self.storage,
+                    root_task_id=root_tid,
+                    origin_task_id=origin_tid,
+                    reason=reason,
+                    detail=detail,
+                    trigger_to_frozen_ms=trigger_to_frozen_ms,
+                )
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("handle_tree_freeze failed for %s", root_tid)
 
     def _kill(self, reason: str) -> None:
         for ch in list(self.child_launchers):
@@ -1297,6 +1382,7 @@ class TaskLauncher:
     def run(self, spec: TaskSpec) -> LaunchResult:
         t0 = time.monotonic()
         self.freeze_events, self.termination, self.live = [], {}, {}
+        self._thawed = False
         if not getattr(self, "_frozen", None):
             self._frozen = threading.Event()
         elif not self._frozen.is_set():
@@ -1325,8 +1411,15 @@ class TaskLauncher:
             self.storage.save_boundary(boundary)
         initial_boundary = boundary.model_copy(deep=True)
         task_id = task.task_id
+        root_task_id = task.root_task_id or task_id
         self.live["task_id"] = task_id
+        self.live["root_task_id"] = root_task_id
+        self.live["condition"] = spec.condition
+        self.live["requester"] = spec.requester
+        self.live["test_hooks"] = self.test_hooks
         self.live["workspace"] = ws
+        from .incident_response import register_live_launcher, unregister_live_launcher
+        register_live_launcher(task_id, self)
         # FW-1: a framework entry point is checked here (never imported by the control plane).
         framework: dict[str, Any] | None = None
         if is_entrypoint(spec.llm):
@@ -1998,8 +2091,10 @@ class TaskLauncher:
                 t_arm_end = time.monotonic()
 
             # Watchdog
+            from .incident_response import is_incident_response_enabled, record_hold_ended
             hard_deadline = time.monotonic() + spec.timeout_s
             frozen_at: float | None = None
+            prev_frozen_tick: float | None = None
             cgroup_resources: dict[str, Any] = {}
             cg_dir_saved = None
             if self.live.get("cgroup"):
@@ -2040,13 +2135,46 @@ class TaskLauncher:
                 if self.cancel_event.is_set() and not self.termination:
                     self._kill("operator_stop")
                 elif self._frozen.is_set():
-                    frozen_at = frozen_at or time.monotonic()
-                    if time.monotonic() - frozen_at >= spec.freeze_timeout_s:
-                        self._kill("frozen_then_killed_after_timeout")
+                    now_mono = time.monotonic()
+                    if frozen_at is None:
+                        frozen_at = now_mono
+                    elif prev_frozen_tick is not None:
+                        hard_deadline += min(0.25, now_mono - prev_frozen_tick)
+                    prev_frozen_tick = now_mono
+                    use_ir = (
+                        not self.termination
+                        and is_incident_response_enabled(
+                            condition=spec.condition, requester=spec.requester, test_hooks=self.test_hooks
+                        )
+                    )
+                    hold_limit_s = (
+                        float(self.test_hooks.get("incident_hold_s", INCIDENT_HOLD_S))
+                        if use_ir
+                        else spec.freeze_timeout_s
+                    )
+                    if now_mono - frozen_at >= hold_limit_s:
+                        if use_ir:
+                            self._kill("hold time ended")
+                            try:
+                                record_hold_ended(
+                                    self.storage,
+                                    root_task_id=self.live.get("root_task_id") or task_id,
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            self._kill("frozen_then_killed_after_timeout")
                 elif not rpc.is_alive():
+                    frozen_at = None
+                    prev_frozen_tick = None
                     self._freeze("broker_socket_died")
                 elif time.monotonic() > hard_deadline + _provider_wait_s(broker):
+                    frozen_at = None
+                    prev_frozen_tick = None
                     self._kill("task_timeout")
+                else:
+                    frozen_at = None
+                    prev_frozen_tick = None
                 hook_fn = self.test_hooks.get("during_run")
                 if hook_fn:
                     hook_fn(self)
@@ -2080,6 +2208,7 @@ class TaskLauncher:
             self._set_task_status(task_id, TaskLifecycle.FAILED, completed=True)
             raise
         finally:
+            unregister_live_launcher(task_id)
             for fd in (gate_w, status_r):
                 if fd != -1:
                     try:
@@ -2154,7 +2283,14 @@ class TaskLauncher:
 
         # Terminal status: completed, timed out (EXPIRED), or stopped (TERMINATED: operator
         # stop, freeze/kill, abort). Launcher errors are FAILED (above, and in run_manager).
-        if (shim_result or {}).get("status") == "completed" and not self.freeze_events:
+        if (shim_result or {}).get("status") == "completed" and (
+            not self.freeze_events
+            or (
+                getattr(self, "_thawed", False)
+                and not self._frozen.is_set()
+                and self.termination.get("reason") == "agent_exited"
+            )
+        ):
             final_status = TaskLifecycle.COMPLETED
         elif self.termination.get("reason") == "task_timeout":
             final_status = TaskLifecycle.EXPIRED
