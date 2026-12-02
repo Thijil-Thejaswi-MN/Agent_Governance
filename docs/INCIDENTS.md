@@ -48,3 +48,66 @@ Policies are stored versioned in `incident_policies` and edited by administrator
 - `admin`, `security_reviewer`: open manual incidents, acknowledge, assign, add notes, update status, and raise response levels (`reason` required).
 - `admin` only: lower response levels, resume non-fail-closed freezes, and update the versioned response policy.
 - `developer`, `team_lead`: may only view `task_tree` incidents on their own runs/team; cannot modify incidents (`403`).
+
+## Export (SIEM & Webhook)
+
+Governance exports incident lifecycle events asynchronously from a transactional SQLite outbox (`siem_outbox`) without blocking enforcement. Events are enqueued in the same database transaction as `incident_timeline` entries and delivered by a background sender (`SiemSender`) with exponential backoff (`1 s`, `5 s`, `30 s`, `2 m`, `10 m`) up to 24 hours. When `siem_outbox` reaches its row cap, oldest delivered rows are dropped first, and any remaining overflow drops oldest rows while incrementing `dropped_count`.
+
+### Event Types & JSON Schema
+
+Four event types are emitted:
+- `incident.opened`
+- `incident.updated` (status, assignee, or severity changes)
+- `incident.response_changed` (response level raised, resumed, or terminated)
+- `incident.resolved`
+
+Example payloads:
+
+```json
+{
+  "schema_version": "1.0",
+  "event_id": "siem_9b3c1a2d4e5f60718293a4b5c6d7e8f9",
+  "event_type": "incident.opened",
+  "timestamp": "2026-12-02T01:00:00+00:00",
+  "incident_id": "inc_1234abcd5678",
+  "subject": {
+    "kind": "task_tree",
+    "id": "task_root_1",
+    "label": ""
+  },
+  "severity": "medium",
+  "status": "open",
+  "level": "restrict",
+  "trigger_event_ids": ["evt_001"],
+  "console_path": "/dashboard/incidents/inc_1234abcd5678"
+}
+```
+
+- `incident.updated`: `event_type` is `"incident.updated"` with updated `severity`, `status`, and `level`.
+- `incident.response_changed`: `event_type` is `"incident.response_changed"` when `level` moves (e.g. `observe -> restrict -> freeze -> terminate`).
+- `incident.resolved`: `event_type` is `"incident.resolved"` with `status: "resolved"`.
+
+### Never-Sent Fields
+
+SIEM payloads use a strict allowlist and **never** include:
+- file contents
+- tool arguments
+- tool results
+- authentication or delegation tokens, or webhook secrets
+
+### Sinks
+
+Configured by administrators via `GET`/`PUT /api/governance/incidents/siem`:
+
+1. **Syslog (`syslog`)**: RFC 5424 over UDP or TCP (RFC 5425 octet-counting framing), facility `local4` (`20`), severity mapped from incident severity (`critical -> 2`, `high -> 3`, `medium -> 4`, `low -> 6`), with the JSON event as the message body.
+2. **Webhook (`webhook`)**: `POST` directly from the control plane to an `https://` URL (`http://` is accepted only for `127.0.0.1` in local tests). Each request includes:
+   - `X-AG-Timestamp`: event timestamp
+   - `X-AG-Signature`: `sha256=<hex HMAC-SHA256 of the raw request body>`
+
+The webhook HMAC secret is read from the `INCIDENT_WEBHOOK_SECRET` environment variable or a file path (`secret_path`) whose mode is `0600`. It is never stored in SQLite, logged, or returned by the API.
+
+For local verification and testing, run the bundled receiver:
+
+```bash
+INCIDENT_WEBHOOK_SECRET="my-secret" python demo/security_monitor/tools/siem_receiver.py --http-port 9900 --syslog-udp-port 9514 --syslog-tcp-port 9515
+```

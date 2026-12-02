@@ -194,9 +194,14 @@ def test_incident_cases_detail_ladder_and_run_banner(page: Page, console_server,
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(f"{console_server.url}/dashboard/incidents")
     expect(page.locator("#incident-cases-list")).to_be_visible()
+    expect(page.locator("#incident-metrics-strip")).to_be_visible()
+    expect(page.locator("#incident-siem-panel")).to_be_visible()
+    expect(page.locator('[data-testid="siem-sink-syslog"]')).to_be_visible()
+    expect(page.locator('[data-testid="siem-sink-webhook"]')).to_be_visible()
     expect(page.locator('[data-testid="incident-case-row"]', has_text=inc_open["title"])).to_be_visible()
     expect(page.locator('[data-testid="incident-case-row"]', has_text=inc_fc["title"])).to_be_visible()
     save_evidence(page, "inc1a_incidents_1440")
+    save_evidence(page, "inc1b_incidents_siem_1440")
 
     # Fail-closed incident hides Resume buttons and shows fail-closed notice
     page.locator('[data-testid="incident-case-row"]', has_text=inc_fc["title"]).click()
@@ -229,8 +234,10 @@ def test_incident_cases_detail_ladder_and_run_banner(page: Page, console_server,
     save_evidence(page, "inc1a_detail_390")
     page.goto(f"{console_server.url}/dashboard/incidents")
     expect(page.locator("#incident-cases-list")).to_be_visible()
+    expect(page.locator("#incident-siem-panel")).to_be_visible()
     assert no_horizontal_scroll(page)
     save_evidence(page, "inc1a_incidents_390")
+    save_evidence(page, "inc1b_incidents_siem_390")
 
     # Run/History page shows open-incident banner
     page.set_viewport_size({"width": 1440, "height": 900})

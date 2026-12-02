@@ -151,6 +151,7 @@ class TaskSpec:
     initial_integrity: str = "trusted"
     inbound_meta: dict[str, Any] | None = None
     use_broker: bool = False
+    harness: bool = False
     # MCP-2: a governed session task of an outside MCP client. There is no agent of ours: the
     # sandbox holds an idle placeholder (agent_shim in "session_holder" mode, blocked on stdin)
     # so the session has a task cgroup, egress proxy and sensor for its stdio servers. The
@@ -1416,6 +1417,7 @@ class TaskLauncher:
         self.live["root_task_id"] = root_task_id
         self.live["condition"] = spec.condition
         self.live["requester"] = spec.requester
+        self.live["harness"] = bool(spec.harness)
         self.live["test_hooks"] = self.test_hooks
         self.live["workspace"] = ws
         from .incident_response import register_live_launcher, unregister_live_launcher
@@ -2091,7 +2093,7 @@ class TaskLauncher:
                 t_arm_end = time.monotonic()
 
             # Watchdog
-            from .incident_response import is_incident_response_enabled, record_hold_ended
+            from .incident_response import is_freeze_hold_enabled, record_hold_ended
             hard_deadline = time.monotonic() + spec.timeout_s
             frozen_at: float | None = None
             prev_frozen_tick: float | None = None
@@ -2143,8 +2145,8 @@ class TaskLauncher:
                     prev_frozen_tick = now_mono
                     use_ir = (
                         not self.termination
-                        and is_incident_response_enabled(
-                            condition=spec.condition, requester=spec.requester, test_hooks=self.test_hooks
+                        and is_freeze_hold_enabled(
+                            condition=spec.condition, harness=bool(spec.harness), test_hooks=self.test_hooks
                         )
                     )
                     hold_limit_s = (

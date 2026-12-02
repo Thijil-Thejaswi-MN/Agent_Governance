@@ -119,6 +119,42 @@ export interface IncidentPolicyRecord {
   can_edit?: boolean;
 }
 
+export interface IncidentMetricValue {
+  count: number;
+  median: number | null;
+  unit: string;
+  enough_data: boolean;
+  display: string;
+}
+
+export interface IncidentMetrics {
+  time_to_acknowledge_s: IncidentMetricValue;
+  time_to_contain_s: IncidentMetricValue;
+  time_to_resolve_s: IncidentMetricValue;
+  trigger_to_frozen_ms: IncidentMetricValue;
+}
+
+export interface SiemSinkStatus {
+  sink: 'syslog' | 'webhook';
+  enabled: boolean;
+  config: Record<string, any>;
+  last_success_at?: string | null;
+  last_error?: string | null;
+  last_error_at?: string | null;
+  backlog: number;
+  dropped_count: number;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export interface SiemSinksResponse {
+  sinks: {
+    syslog: SiemSinkStatus;
+    webhook: SiemSinkStatus;
+  };
+  can_manage: boolean;
+}
+
 export interface TaskRecord {
   owner?: string | null;
   team?: string | null;

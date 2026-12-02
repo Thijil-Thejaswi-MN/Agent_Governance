@@ -719,6 +719,39 @@ class GovernanceStorage:
                     created_at TEXT NOT NULL
                 )
             """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS siem_config (
+                    sink TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    last_success_at TEXT,
+                    last_error TEXT,
+                    last_error_at TEXT,
+                    dropped_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    updated_by TEXT NOT NULL
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS siem_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL,
+                    sink TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    created_epoch REAL NOT NULL,
+                    delivered_at TEXT,
+                    last_error TEXT,
+                    UNIQUE(event_id, sink)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_siem_outbox_pending ON siem_outbox(status, next_attempt_at)")
             conn.commit()
 
     # --- Task Methods ---
@@ -3093,6 +3126,68 @@ class GovernanceStorage:
             rows = conn.execute(sql, tuple(params)).fetchall()
             return [self._row_to_incident(r) for r in rows]
 
+    def _enqueue_siem_outbox_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        siem_payload: dict[str, Any],
+        *,
+        max_rows: int | None = None,
+    ) -> int:
+        enabled_sinks = conn.execute(
+            "SELECT sink FROM siem_config WHERE enabled = 1"
+        ).fetchall()
+        if not enabled_sinks:
+            return 0
+        cap = int(max_rows if max_rows is not None else int(os.environ.get("SIEM_OUTBOX_MAX_ROWS", "10000") or 10000))
+        cap = max(1, cap)
+        now_epoch = time.time()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        event_id = str(siem_payload["event_id"])
+        event_type = str(siem_payload["event_type"])
+        payload_json = json.dumps(siem_payload, separators=(",", ":"), sort_keys=True)
+        inserted = 0
+        for srow in enabled_sinks:
+            sink = str(srow["sink"])
+            cur_count = int(conn.execute("SELECT COUNT(*) FROM siem_outbox").fetchone()[0])
+            if cur_count >= cap:
+                need = cur_count - cap + 1
+                delivered_ids = [
+                    r["id"]
+                    for r in conn.execute(
+                        "SELECT id FROM siem_outbox WHERE status = 'delivered' ORDER BY id ASC LIMIT ?",
+                        (need,),
+                    ).fetchall()
+                ]
+                if delivered_ids:
+                    ph = ",".join("?" for _ in delivered_ids)
+                    conn.execute(f"DELETE FROM siem_outbox WHERE id IN ({ph})", delivered_ids)
+                cur_count = int(conn.execute("SELECT COUNT(*) FROM siem_outbox").fetchone()[0])
+                if cur_count >= cap:
+                    need2 = cur_count - cap + 1
+                    drop_rows = conn.execute(
+                        "SELECT id, sink FROM siem_outbox ORDER BY id ASC LIMIT ?",
+                        (need2,),
+                    ).fetchall()
+                    if drop_rows:
+                        ph2 = ",".join("?" for _ in drop_rows)
+                        conn.execute(f"DELETE FROM siem_outbox WHERE id IN ({ph2})", [r["id"] for r in drop_rows])
+                        for dr in drop_rows:
+                            conn.execute(
+                                "UPDATE siem_config SET dropped_count = dropped_count + 1 WHERE sink = ?",
+                                (dr["sink"],),
+                            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO siem_outbox (
+                    event_id, sink, event_type, payload_json, status, attempts,
+                    next_attempt_at, created_at, created_epoch
+                ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                """,
+                (event_id, sink, event_type, payload_json, now_epoch, now_utc, now_epoch),
+            )
+            inserted += 1
+        return inserted
+
     def add_incident_timeline(
         self,
         incident_id: str,
@@ -3104,6 +3199,8 @@ class GovernanceStorage:
         task_id: str | None = None,
         details: dict[str, Any] | None = None,
         timestamp: str | None = None,
+        siem_payload: dict[str, Any] | None = None,
+        outbox_max_rows: int | None = None,
     ) -> dict[str, Any]:
         now_utc = timestamp or datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.get_connection() as conn:
@@ -3115,6 +3212,8 @@ class GovernanceStorage:
                 """,
                 (incident_id, now_utc, kind, actor, event_id, task_id, summary, json.dumps(details or {})),
             )
+            if siem_payload is not None:
+                self._enqueue_siem_outbox_in_tx(conn, siem_payload, max_rows=outbox_max_rows)
             conn.commit()
             eid = cur.lastrowid
         return {
@@ -3239,3 +3338,134 @@ class GovernanceStorage:
             "reason": reason,
             "created_at": now_utc,
         }
+
+    # --- SIEM Config & Outbox ---
+
+    def get_siem_sinks(self) -> dict[str, dict[str, Any]]:
+        defaults: dict[str, dict[str, Any]] = {
+            "syslog": {
+                "sink": "syslog",
+                "enabled": False,
+                "config": {"transport": "udp", "host": "", "port": 5514},
+                "last_success_at": None,
+                "last_error": None,
+                "last_error_at": None,
+                "backlog": 0,
+                "dropped_count": 0,
+                "updated_at": None,
+                "updated_by": None,
+            },
+            "webhook": {
+                "sink": "webhook",
+                "enabled": False,
+                "config": {"url": "", "secret_path": ""},
+                "last_success_at": None,
+                "last_error": None,
+                "last_error_at": None,
+                "backlog": 0,
+                "dropped_count": 0,
+                "updated_at": None,
+                "updated_by": None,
+            },
+        }
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM siem_config").fetchall()
+            counts = {
+                r["sink"]: int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT sink, COUNT(*) AS cnt FROM siem_outbox WHERE status = 'pending' GROUP BY sink"
+                ).fetchall()
+            }
+            for r in rows:
+                sk = str(r["sink"])
+                if sk not in defaults:
+                    continue
+                cfg = json.loads(r["config_json"] or "{}")
+                defaults[sk] = {
+                    "sink": sk,
+                    "enabled": bool(r["enabled"]),
+                    "config": cfg,
+                    "last_success_at": r["last_success_at"],
+                    "last_error": r["last_error"],
+                    "last_error_at": r["last_error_at"],
+                    "backlog": counts.get(sk, 0),
+                    "dropped_count": int(r["dropped_count"] or 0),
+                    "updated_at": r["updated_at"],
+                    "updated_by": r["updated_by"],
+                }
+        return defaults
+
+    def save_siem_sink(self, sink: str, *, enabled: bool, config: dict[str, Any], updated_by: str) -> dict[str, Any]:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        clean_cfg = dict(config or {})
+        clean_cfg.pop("secret", None)
+        clean_cfg.pop("webhook_secret", None)
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO siem_config (sink, enabled, config_json, updated_at, updated_by)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(sink) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    config_json=excluded.config_json,
+                    updated_at=excluded.updated_at,
+                    updated_by=excluded.updated_by
+                """,
+                (sink, 1 if enabled else 0, json.dumps(clean_cfg), now_utc, updated_by),
+            )
+            conn.commit()
+        return self.get_siem_sinks()[sink]
+
+    def enqueue_siem_event(self, siem_payload: dict[str, Any], *, max_rows: int | None = None) -> int:
+        with self.get_connection() as conn:
+            cnt = self._enqueue_siem_outbox_in_tx(conn, siem_payload, max_rows=max_rows)
+            conn.commit()
+            return cnt
+
+    def get_due_siem_outbox(self, *, now_epoch: float | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        now_ep = float(now_epoch if now_epoch is not None else time.time())
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM siem_outbox
+                WHERE status = 'pending' AND next_attempt_at <= ?
+                ORDER BY id ASC LIMIT ?
+                """,
+                (now_ep, int(limit)),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d.get("payload_json") or "{}")
+                out.append(d)
+            return out
+
+    def mark_siem_delivered(self, outbox_id: int, sink: str) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE siem_outbox SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?",
+                (now_utc, int(outbox_id)),
+            )
+            conn.execute(
+                "UPDATE siem_config SET last_success_at = ?, last_error = NULL WHERE sink = ?",
+                (now_utc, sink),
+            )
+            conn.commit()
+
+    def mark_siem_retry(
+        self, outbox_id: int, sink: str, *, attempts: int, next_attempt_at: float, error: str, dead: bool = False
+    ) -> None:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        err_short = str(error)[:500]
+        new_status = "dead" if dead else "pending"
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE siem_outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ? WHERE id = ?",
+                (new_status, int(attempts), float(next_attempt_at), err_short, int(outbox_id)),
+            )
+            conn.execute(
+                "UPDATE siem_config SET last_error = ?, last_error_at = ? WHERE sink = ?",
+                (err_short, now_utc, sink),
+            )
+            conn.commit()

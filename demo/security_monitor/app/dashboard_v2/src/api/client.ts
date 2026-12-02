@@ -187,11 +187,19 @@ export const api = {
       can_make_rule: boolean;
       cases: import('../types').IncidentCase[];
       cases_total: number;
+      metrics?: import('../types').IncidentMetrics;
       can_operate: boolean;
       can_lower_response: boolean;
       can_manage_policy: boolean;
     }>(`${API_BASE}/incidents${qs ? `?${qs}` : ''}`);
   },
+  getSiemSinks: () =>
+    request<import('../types').SiemSinksResponse>(`${API_BASE}/incidents/siem`),
+  updateSiemSink: (sink: 'syslog' | 'webhook', enabled: boolean, config: Record<string, any>) =>
+    request<{ sink: import('../types').SiemSinkStatus; sinks: import('../types').SiemSinksResponse['sinks'] }>(
+      `${API_BASE}/incidents/siem/${encodeURIComponent(sink)}`,
+      { method: 'PUT', body: JSON.stringify({ enabled, config }) }
+    ),
   getBlockedActions: (limit: number = 200) =>
     request<{ incidents: Incident[]; total: number; can_make_rule: boolean }>(
       `${API_BASE}/incidents/blocked-actions?limit=${limit}`

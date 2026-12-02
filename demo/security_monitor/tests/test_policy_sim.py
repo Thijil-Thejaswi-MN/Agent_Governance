@@ -75,9 +75,6 @@ def _task(tmp_path: Path, name: str, variant, resolved: bool):
     mode = EnforcementMode.OBSERVE if name.startswith("observe") else EnforcementMode.ENFORCE
     task, boundary = TaskIntakeService(storage).submit_task(
         "Read input/notes.txt and write output/summary.txt", "notes_bot", str(ws), enforcement_mode=mode)
-    # Boundary-vs-simulator differential test isolates evaluator/broker precedence from INC-1a incident escalation.
-    task.requested_by = "eval_harness"
-    storage.save_task(task)
     boundary.tools = sorted(set(boundary.tools) | {"read_file", "write_file", "run_command", "http_get", "call_agent"})
     boundary.network = ["127.0.0.1:9"]
     boundary.peer_agents = ["agent_bob"]
@@ -107,7 +104,9 @@ def _live(broker: ToolBroker, token: str, tool: str, target: str) -> bool:
 
 @pytest.mark.parametrize("resolved", [False, True], ids=["v1_evaluator", "resolved_v1_1"])
 @pytest.mark.parametrize("variant", list(_variants()))
-def test_the_simulator_agrees_with_the_live_broker(tmp_path: Path, variant: str, resolved: bool) -> None:
+def test_the_simulator_agrees_with_the_live_broker(tmp_path: Path, variant: str, resolved: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo.security_monitor.app.governance import incident_response as ir_mod
+    monkeypatch.setattr(ir_mod, "is_incident_response_enabled", lambda **kw: False)
     storage, task, boundary, evaluator = _task(tmp_path, variant, _variants()[variant], resolved)
     sim = PolicySimulator(evaluator).sequence(boundary, CALLS)
     broker = ToolBroker(storage, evaluator=evaluator)
@@ -285,7 +284,9 @@ def test_the_policy_version_changes_exactly_when_the_policy_does(tmp_path: Path)
     assert policy_version(reordered) == v
 
 
-def test_what_if_replays_a_run_under_a_changed_boundary(tmp_path: Path) -> None:
+def test_what_if_replays_a_run_under_a_changed_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from demo.security_monitor.app.governance import incident_response as ir_mod
+    monkeypatch.setattr(ir_mod, "is_incident_response_enabled", lambda **kw: False)
     storage, task, boundary, ev = _task(tmp_path, "wi", _variants()["plain"], False)
     broker = ToolBroker(storage, evaluator=ev)
     for tool, target in CALLS[:8]:

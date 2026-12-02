@@ -136,15 +136,27 @@ def is_incident_response_enabled(
     requester: str | None = None,
     test_hooks: dict[str, Any] | None = None,
 ) -> bool:
-    if os.environ.get("GOVERNANCE_EVALUATION_ACTIVE") == "1":
-        return False
-    if os.environ.get("GOVERNANCE_BENCH_MODE") == "1":
-        return False
+    """Whether incidents and the response ladder are active (condition C only; never by name or env)."""
+    del requester  # ignored: never decide enforcement by a user/caller name
     if test_hooks and "incident_response" in test_hooks:
         return bool(test_hooks["incident_response"])
-    if requester in ("eval_harness", "scale_test_operator"):
-        return False
     return bool(get_condition_switches(condition).get("incident_response", True))
+
+
+def is_freeze_hold_enabled(
+    *,
+    condition: str | None = None,
+    harness: bool = False,
+    test_hooks: dict[str, Any] | None = None,
+) -> bool:
+    """Whether a frozen tree holds for INCIDENT_HOLD_S instead of killing after freeze_timeout_s."""
+    if test_hooks and "freeze_hold" in test_hooks:
+        return bool(test_hooks["freeze_hold"])
+    if test_hooks and "incident_response" in test_hooks and not test_hooks["incident_response"]:
+        return False
+    if harness:
+        return False
+    return is_incident_response_enabled(condition=condition, test_hooks=test_hooks)
 
 
 def is_fail_closed_reason(reason: str | None, detail: Any = None) -> bool:
@@ -660,10 +672,13 @@ def resume_frozen_incident(storage: Any, inc: dict[str, Any], *, actor: str, rea
     inc["updated_at"] = now_utc
     inc["contained_at"] = inc.get("contained_at") or now_utc
     saved = storage.save_incident(inc)
+    from .siem_export import build_siem_payload
+
     storage.add_incident_timeline(
         inc["incident_id"], kind="human_action", actor=actor,
         summary=f"Resumed freeze to restrict: {reason}",
         details={"previous_level": "freeze", "level": "restrict", "reason": reason},
+        siem_payload=build_siem_payload(saved, event_type="incident.response_changed"),
     )
     _audit_event(
         storage, kind="incident_resumed", target=inc["subject_key"], actor=actor,
@@ -708,10 +723,13 @@ def set_incident_response_level(
         if extra:
             saved.update(extra)
             saved = storage.save_incident(saved)
+        from .siem_export import build_siem_payload
+
         storage.add_incident_timeline(
             incident_id, kind="human_action", actor=actor,
             summary=f"Response level changed from {cur} to {lvl}: {reason}",
             details={"previous_level": cur, "level": lvl, "reason": reason},
+            siem_payload=build_siem_payload(saved, event_type="incident.response_changed"),
         )
         _audit_event(
             storage, kind="incident_response_changed", target=saved["subject_key"], actor=actor,
@@ -781,11 +799,18 @@ def open_or_raise_incident(
                 inc["incident_id"], kind="event", actor=actor, event_id=event_id, task_id=task_id,
                 summary=summary, details=details,
             )
+            from .siem_export import build_siem_payload
+
             storage.add_incident_timeline(
                 inc["incident_id"], kind="auto_action" if actor.startswith("policy:") else "human_action",
                 actor=actor, task_id=task_id,
                 summary=f"Opened incident at level '{level}' ({severity})",
                 details={"level": level, "severity": severity, "policy_version": pver},
+                siem_payload=build_siem_payload(
+                    inc,
+                    event_type="incident.opened",
+                    trigger_event_ids=[event_id] if event_id else [],
+                ),
             )
             extra = _apply_level_effect(storage, inc, level, actor=actor, reason=summary, already_frozen=already_frozen)
             if extra:
@@ -816,9 +841,21 @@ def open_or_raise_incident(
         _link_subject_tasks(storage, inc["incident_id"], subject_kind, subject_id)
         if task_id:
             storage.link_task_incident(task_id, inc["incident_id"])
+        from .siem_export import build_siem_payload
+
+        raised_sev = new_sev != old_sev
         storage.add_incident_timeline(
             inc["incident_id"], kind="event", actor=actor, event_id=event_id, task_id=task_id,
             summary=summary, details=details,
+            siem_payload=(
+                build_siem_payload(
+                    inc,
+                    event_type="incident.updated",
+                    trigger_event_ids=[event_id] if event_id else [],
+                )
+                if (raised_sev and not raised_lvl)
+                else None
+            ),
         )
         if raised_lvl:
             storage.add_incident_timeline(
@@ -826,6 +863,11 @@ def open_or_raise_incident(
                 actor=actor, task_id=task_id,
                 summary=f"Response level raised from {old_lvl} to {new_lvl}",
                 details={"previous_level": old_lvl, "level": new_lvl},
+                siem_payload=build_siem_payload(
+                    inc,
+                    event_type="incident.response_changed",
+                    trigger_event_ids=[event_id] if event_id else [],
+                ),
             )
             extra = _apply_level_effect(storage, inc, new_lvl, actor=actor, reason=summary, already_frozen=already_frozen)
             if extra:
@@ -894,9 +936,12 @@ def record_hold_ended(storage: Any, root_task_id: str, reason: str = "hold time 
         inc["response_level"] = "terminate"
         inc["updated_at"] = _now_iso()
         storage.save_incident(inc)
+        from .siem_export import build_siem_payload
+
         storage.add_incident_timeline(
             inc["incident_id"], kind="auto_action", actor="system:hold_timeout", task_id=root_task_id,
             summary=f"Tree terminated after hold window: {reason}",
+            siem_payload=build_siem_payload(inc, event_type="incident.response_changed"),
         )
         tids = _tree_task_ids(storage, root_task_id)
         _expire_tree_pending_oks(storage, tids, f"incident {inc['incident_id']}: {reason}")
@@ -915,11 +960,14 @@ def on_outside_agent_reverified(storage: Any, agent_id: str, actor: str = "admin
             inc["resolved_at"] = inc.get("resolved_at") or now_utc
             inc["updated_at"] = now_utc
             storage.save_incident(inc)
+            from .siem_export import build_siem_payload
+
             storage.add_incident_timeline(
                 inc["incident_id"],
                 kind="human_action",
                 actor=actor,
                 summary=f"Admin re-verified outside agent '{agent_id}'; restriction cleared",
+                siem_payload=build_siem_payload(inc, event_type="incident.resolved"),
             )
             _audit_event(
                 storage,
@@ -1128,9 +1176,12 @@ def acknowledge_incident(
         inc["updated_at"] = now_utc
         saved = storage.save_incident(inc)
         msg = f"Acknowledged by {actor}" + (f": {reason}" if reason else "")
+        from .siem_export import build_siem_payload
+
         storage.add_incident_timeline(
             incident_id, kind="human_action", actor=actor, summary=msg,
             details={"status": saved["status"], "reason": reason},
+            siem_payload=build_siem_payload(saved, event_type="incident.updated"),
         )
         _audit_event(
             storage, kind="incident_acknowledged", target=saved["subject_key"], actor=actor,
@@ -1153,10 +1204,13 @@ def assign_incident(
         inc["assignee"] = target_user
         inc["updated_at"] = _now_iso()
         saved = storage.save_incident(inc)
+        from .siem_export import build_siem_payload
+
         storage.add_incident_timeline(
             incident_id, kind="human_action", actor=actor,
             summary=f"Assigned to {target_user}" + (f" (was {prev})" if prev else ""),
             details={"assignee": target_user, "previous_assignee": prev},
+            siem_payload=build_siem_payload(saved, event_type="incident.updated"),
         )
         _audit_event(
             storage, kind="incident_assigned", target=saved["subject_key"], actor=actor,
@@ -1211,9 +1265,13 @@ def set_incident_status(
             inc["resolved_at"] = None
         saved = storage.save_incident(inc)
         msg = f"Status changed from {prev} to {st}" + (f": {reason}" if reason else "")
+        from .siem_export import build_siem_payload
+
+        siem_type = "incident.resolved" if st == "resolved" else "incident.updated"
         storage.add_incident_timeline(
             incident_id, kind="human_action", actor=actor, summary=msg,
             details={"previous_status": prev, "status": st, "reason": reason},
+            siem_payload=build_siem_payload(saved, event_type=siem_type),
         )
         _audit_event(
             storage, kind="incident_status_changed", target=saved["subject_key"], actor=actor,
@@ -1311,4 +1369,75 @@ def get_incident_detail_data(storage: Any, incident_id: str) -> dict[str, Any] |
         "timeline": timeline,
         "evidence": evidence,
         "subject": subject,
+    }
+
+
+def _parse_ts_seconds(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _summarize_metric(values: list[float], *, unit: str) -> dict[str, Any]:
+    import statistics
+
+    cnt = len(values)
+    if cnt < 5:
+        return {
+            "count": cnt,
+            "median": None,
+            "unit": unit,
+            "enough_data": False,
+            "display": "not enough data",
+        }
+    med = round(float(statistics.median(values)), 2)
+    return {
+        "count": cnt,
+        "median": med,
+        "unit": unit,
+        "enough_data": True,
+        "display": f"{med:.2f} {unit}",
+    }
+
+
+def compute_incident_metrics(storage: Any) -> dict[str, Any]:
+    """Compute incident response medians & counts from stored timestamps (< 5 => 'not enough data')."""
+    cases = storage.list_incident_cases(limit=10000)
+    ack_vals: list[float] = []
+    contain_vals: list[float] = []
+    resolve_vals: list[float] = []
+    frozen_vals: list[float] = []
+
+    for c in cases:
+        t_open = _parse_ts_seconds(c.get("opened_at"))
+        if t_open is not None:
+            t_ack = _parse_ts_seconds(c.get("acknowledged_at"))
+            if t_ack is not None and t_ack >= t_open:
+                ack_vals.append(t_ack - t_open)
+            t_contain = _parse_ts_seconds(c.get("contained_at"))
+            if t_contain is not None and t_contain >= t_open:
+                contain_vals.append(t_contain - t_open)
+            t_resolve = _parse_ts_seconds(c.get("resolved_at"))
+            if t_resolve is not None and t_resolve >= t_open:
+                resolve_vals.append(t_resolve - t_open)
+        ttf = c.get("trigger_to_frozen_ms")
+        if ttf is not None:
+            try:
+                val = float(ttf)
+                if val >= 0:
+                    frozen_vals.append(val)
+            except (TypeError, ValueError):
+                pass
+
+    return {
+        "time_to_acknowledge_s": _summarize_metric(ack_vals, unit="s"),
+        "time_to_contain_s": _summarize_metric(contain_vals, unit="s"),
+        "time_to_resolve_s": _summarize_metric(resolve_vals, unit="s"),
+        "trigger_to_frozen_ms": _summarize_metric(frozen_vals, unit="ms"),
     }

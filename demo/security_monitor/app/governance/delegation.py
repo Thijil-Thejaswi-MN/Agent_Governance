@@ -368,6 +368,7 @@ class DelegationManager:
                 timeout_s=deadline_s,
                 condition=caller_task.condition,
                 use_broker=bool(getattr(caller_task, "condition", None) in ("A", "P", "W") or (caller_boundary.metadata or {}).get("use_broker")),
+                harness=bool(getattr(getattr(self.parent_launcher, "spec", None), "harness", False)),
                 owner=caller_task.owner,
                 team=caller_task.team,
                 parent_task_id=caller_task_id,
