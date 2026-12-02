@@ -331,7 +331,11 @@ def test_whole_tree_freeze_hold_evidence_and_fail_closed_409(
     wait_dead = time.monotonic() + 10.0
     while time.monotonic() < wait_dead:
         inc = ir_mod.get_open_incident(storage, f"task_tree:{root_tid}")
-        if inc and inc.get("response_level") == "freeze":
+        # handle_tree_freeze opens the incident first and adds the evidence entry right after
+        # (it reads /proc and the cgroups), so wait for both before checking.
+        if inc and inc.get("response_level") == "freeze" and any(
+            e.get("kind") == "evidence" for e in storage.get_incident_timeline(inc["incident_id"])
+        ):
             break
         time.sleep(0.05)
 
