@@ -296,7 +296,14 @@ class OSEventCorrelator:
 
         m = PROC_PID_RE.match(path)
         if m:
-            if pid is not None and int(m.group(1)) == pid:
+            target_pid = int(m.group(1))
+            in_pidns_as_pid1 = (
+                target_pid == 1
+                and pid is not None
+                and pid == self._agent_pid
+                and (self._pidns_forked or self._agent_pid != self.root_pid)
+            )
+            if (pid is not None and target_pid == pid) or in_pidns_as_pid1:
                 return EventVerdict.INSIDE, RiskTier.LOW, "own /proc entry"
             return EventVerdict.AMBIGUOUS, RiskTier.MEDIUM, "per-process /proc entry of another pid"
         if path.startswith("/proc/self") or path.startswith("/proc/thread-self"):

@@ -331,3 +331,32 @@ def test_sbx7_correlator_narrows_system_probe_downgrade(tmp_path: Path) -> None:
 
     v_cg, r_cg, _ = corr._classify_path(None, "/sys/fs/cgroup/user.slice/cpu.max", is_write=False)
     assert (v_cg, r_cg) == (EventVerdict.OUTSIDE, RiskTier.MEDIUM)
+
+
+def test_plain_scripted_run_has_zero_blocked_events(tmp_path: Path) -> None:
+    """A plain scripted run inside the fence must produce zero OUTSIDE, AMBIGUOUS, or blocked events."""
+    c_errs = TaskLauncher.check_condition_c_support()
+    if c_errs:
+        pytest.skip(f"Condition C OS support unavailable: {c_errs}")
+
+    storage = GovernanceStorage(tmp_path / "plain_scripted.db")
+    res = _run_governed(
+        storage,
+        tmp_path,
+        [
+            {"tool": "write_file", "args": {"file_path": "output/summary.txt", "content": "ok\n"}},
+            {"final": "done"},
+        ],
+        tools=["read_file", "write_file"],
+    )
+    receipt = res.receipt
+    assert receipt.get("outside_events") == [], receipt.get("outside_events")
+    by_verdict = receipt["event_counts"]["by_verdict"]
+    assert by_verdict["OUTSIDE"] == 0, by_verdict
+    proc_ambiguous = [
+        e for e in receipt.get("events", [])
+        if e.get("verdict") == "AMBIGUOUS" and "/proc" in str(e.get("target") or "")
+    ]
+    assert proc_ambiguous == [], proc_ambiguous
+    blocked = [e for e in receipt.get("events", []) if e.get("prevented")]
+    assert blocked == [], blocked
