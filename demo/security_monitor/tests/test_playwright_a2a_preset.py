@@ -77,6 +77,8 @@ def test_a2a_preset_playwright(page: Page, a2a_console_server, tmp_path: Path):
 
     # Screenshot 2: Incidents page
     page.goto(f"{console_server.url}/dashboard/incidents")
+    # INC-1a: "Incidents" (grouped cases) is now the default tab; the blocked-action list is its own tab.
+    page.locator("#tab-blocked-actions").click()
     expect(page.locator("h1")).to_contain_text("blocked action")
 
     # Check for Landlock incident
