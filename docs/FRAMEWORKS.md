@@ -51,17 +51,21 @@ Then name it in the agent profile (or the task spec):
   output (`REFUSED by governance: <reason>`); nothing is raised into the framework.
 - **Its process is in the sandbox.** The launcher copies the module and the adapters into the
   task's read-only runtime folder; the agent shim imports them there and runs the agent in the
-  same process, after the broker connection (fd 3) is set up and Landlock, seccomp (no Unix
-  sockets, SEC-1), the egress proxy and the sensor apply. So a custom tool of the team's own that
-  calls `open()` or `requests` directly is still confined (Landlock refuses files outside the
-  boundary and direct TCP connections) and recorded by the sensor.
+  same process, after the broker connection (fd 3) is set up and Landlock, seccomp (allowing only
+  `AF_INET`/`AF_INET6` sockets with protocol `0`/`IPPROTO_TCP`/`IPPROTO_UDP`, blocking `AF_UNIX`,
+  `IPPROTO_MPTCP`, datagram `socketpair`, and keyring syscalls), a fresh session keyring, a
+  PID-namespaced `/proc` (`hidepid=2`), the egress proxy, and the sensor apply. So a custom tool
+  that calls `open()` or `requests` directly is confined (Landlock refuses files outside the
+  boundary and direct TCP connections; tasks without an isolated network namespace still rely on
+  Landlock TCP connect rules and the seccomp protocol allowlist) and recorded by the sensor.
 - **The control plane never imports the module.** It checks the path, the framework, the factory
   name and the model, hashes the module, and records `framework`, version and `module_sha256` in
   the receipt. The run page and the inventory say "built with LangGraph <version>" or "built with
   OpenAI Agents SDK <version>".
-- The framework's libraries (the virtualenv) are readable by the task, read-only. Refused probes
-  of system locations by those libraries (e.g. a CPU-count read of `/sys/fs/cgroup/*/cpu.max`) are
-  kept in the receipt but not counted as the agent's blocked actions.
+- The framework's libraries (the virtualenv) are readable by the task, read-only. Refused
+  read-only probes of specific runtime-sizing paths (`/sys/devices/system/cpu/**`,
+  `/sys/kernel/mm/transparent_hugepage/**`, and `/sys/fs/cgroup/**/{cpu.max,cpu.cfs_quota_us,cpu.cfs_period_us,memory.max,memory.limit_in_bytes}`)
+  are kept in the receipt as `MEDIUM` probes rather than counted as the agent's blocked actions.
 
 ## What isn't governed
 

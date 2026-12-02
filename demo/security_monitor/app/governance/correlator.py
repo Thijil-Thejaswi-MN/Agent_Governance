@@ -47,12 +47,30 @@ O_DIRECTORY = 0o200000
 O_PATH = 0o10000000
 PROC_PID_RE = re.compile(r"^/proc/(\d+)(/|$)")
 DENIAL_RESULTS = ("EACCES", "EPERM")
-_SYSTEM_PROBE_ROOTS = ("/sys", "/opt", "/var/lib", "/usr/local", "/snap")
+_SYSTEM_PROBE_PREFIXES = (
+    "/sys/devices/system/cpu",
+    "/sys/kernel/mm/transparent_hugepage",
+)
+_SYSTEM_PROBE_CGROUP_FILES = frozenset({
+    "cpu.max",
+    "cpu.cfs_quota_us",
+    "cpu.cfs_period_us",
+    "memory.max",
+    "memory.limit_in_bytes",
+})
 
 
 def _under(path: str, prefix: str) -> bool:
     prefix = prefix.rstrip("/")
     return path == prefix or path.startswith(prefix + "/")
+
+
+def _is_system_runtime_probe(path: str) -> bool:
+    if any(_under(path, p) for p in _SYSTEM_PROBE_PREFIXES):
+        return True
+    if _under(path, "/sys/fs/cgroup"):
+        return os.path.basename(path) in _SYSTEM_PROBE_CGROUP_FILES
+    return False
 
 
 def _iso_from_ms(ms: int | None) -> str:
@@ -127,6 +145,9 @@ class OSEventCorrelator:
 
         self.sensor_pid: int | None = None
         self.root_pid: int | None = None
+        self._agent_pid: int | None = None
+        self._pidns_forked = False
+        self._pidns_child_pid: int | None = None
         self.harness_pids: set[int] = set(harness_pids or ())
         self.unresolved_relative_paths: int = 0
         self.setup_done = False
@@ -203,7 +224,7 @@ class OSEventCorrelator:
             return "mcp_server", EventVerdict.INSIDE, RiskTier.LOW, f"inside the MCP server's sandbox profile ({label})", op, rights
         # A read-only probe of a system location (e.g. a runtime reading /sys/fs/cgroup/*/cpu.max
         # to size a thread pool) is outside the profile but not private data: medium, not high.
-        probe = op == "file_read" and all(any(_under(p, root) for root in _SYSTEM_PROBE_ROOTS) for p, _ in rights)
+        probe = op == "file_read" and all(_is_system_runtime_probe(p) for p, _ in rights)
         if probe:
             # Recorded in full, but (as for a framework runtime, FW-1) not counted as an action
             # the agent or the outside client chose: the server's own runtime did it.
@@ -292,7 +313,7 @@ class OSEventCorrelator:
             if _under(path, "/etc") and any(fnmatch.fnmatch(name, pat.lower()) for pat in SENSITIVE_FILE_PATTERNS):
                 return EventVerdict.AMBIGUOUS, RiskTier.HIGH, "sensitive file inside runtime system profile"
             return EventVerdict.INSIDE, RiskTier.LOW, "runtime system path (sandbox profile)"
-        if not is_write and self.runtime_ro_paths and any(_under(path, r) for r in _SYSTEM_PROBE_ROOTS):
+        if not is_write and self.runtime_ro_paths and _is_system_runtime_probe(path):
             # FW-1: a framework runtime probing system locations (e.g. a Rust extension reading
             # /sys/fs/cgroup/*/cpu.max to size a thread pool): outside, but not private data.
             return EventVerdict.OUTSIDE, RiskTier.MEDIUM, "read-only probe of a system location by the framework runtime"
@@ -492,13 +513,32 @@ class OSEventCorrelator:
                                        spec=prof["spec"], channel="mcp_server", contained_by=contained)
 
         phase = "agent"
+        ppid = ev.get("ppid")
+        if (not self.setup_done and pid == self.root_pid and sc in ("clone", "fork", "vfork")
+                and ev.get("result") == "ok"):
+            self._pidns_forked = True
+            ret_pid = ev.get("ret")
+            if isinstance(ret_pid, int) and ret_pid > 0:
+                self._pidns_child_pid = ret_pid
+        is_pidns_setup_child = (
+            not self.setup_done
+            and pid is not None
+            and (
+                (self.root_pid is not None and ppid == self.root_pid)
+                or (self._pidns_forked and (pid == 1 or pid == self._pidns_child_pid))
+            )
+        )
         is_harness = (pid is not None and pid in self.harness_pids)
-        if is_harness or (pid == self.root_pid and not self.setup_done):
+        if is_harness or ((pid == self.root_pid or is_pidns_setup_child) and not self.setup_done):
             phase = "launch_chain_setup"
-            if (pid == self.root_pid and sc in ("execve", "execveat") and ev.get("result") == "ok"
+            if ((pid == self.root_pid or is_pidns_setup_child)
+                    and sc in ("execve", "execveat") and ev.get("result") == "ok"
                     and os.path.realpath(ev.get("abs_target") or "") == self.interpreter):
                 self.setup_done = True
-                self.harness_pids.discard(self.root_pid)
+                self._agent_pid = pid
+                self.harness_pids.discard(pid)
+                if self.root_pid is not None:
+                    self.harness_pids.discard(self.root_pid)
 
         boundary = boundary_provider()
         if attributed is None:
@@ -513,7 +553,8 @@ class OSEventCorrelator:
             _, _, _, op, rights = self._classify(ev, boundary)
         else:
             verdict, risk, rule, op, rights = self._classify(ev, boundary)
-        channel = "agent_process" if pid == self.root_pid else "shell"
+        agent_pid = self._agent_pid if self._agent_pid is not None else self.root_pid
+        channel = "agent_process" if pid == agent_pid else "shell"
         return self._finish_record(ev, boundary, attributed, cg_path, tool_call, phase, verdict, risk, rule, op, rights,
                                    spec=self.spec, channel=channel)
 

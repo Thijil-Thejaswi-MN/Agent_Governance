@@ -940,6 +940,44 @@ class BrokerRPCServer:
                 self._pending_calls.pop(stale)["reason"] = "never_started"
         return call_id
 
+    def _resolve_child_host_pid(self, peer: int | None, ns_pid: int) -> tuple[int, bool]:
+        """Map a namespace-local child PID to its host PID via the task cgroup + /proc/<pid>/status NSpid."""
+        if not peer:
+            return ns_pid, False
+        if self.ppid_reader(ns_pid) == peer:
+            return ns_pid, True
+        if not self.expected_cgroup:
+            return ns_pid, False
+        procs_path = f"/sys/fs/cgroup{self.expected_cgroup}/cgroup.procs"
+        try:
+            with open(procs_path, "r", encoding="utf-8", errors="replace") as f:
+                cands = f.read().split()
+        except OSError:
+            return ns_pid, False
+        target_ns = str(ns_pid)
+        for cand_s in cands:
+            try:
+                cand = int(cand_s)
+            except ValueError:
+                continue
+            if cand <= 1:
+                continue
+            try:
+                with open(f"/proc/{cand}/status", "r", encoding="utf-8", errors="replace") as sf:
+                    nspids: list[str] = []
+                    for line in sf:
+                        if line.startswith("NSpid:"):
+                            nspids = line.split()[1:]
+                            break
+            except OSError:
+                continue
+            if len(nspids) < 2 or nspids[-1] != target_ns:
+                continue
+            cand_ppid = self.ppid_reader(cand)
+            if cand_ppid == peer or (cand_ppid is not None and self.ppid_reader(cand_ppid) == peer):
+                return cand, True
+        return ns_pid, False
+
     def _h_run_command_begin(self, token: str, p: dict[str, Any]) -> Any:
         """The shim has spawned an allowed command (held at a gate) and reports its pid.
 
@@ -958,8 +996,9 @@ class BrokerRPCServer:
         if entry is None:
             raise PermissionError(f"unknown or already used call_id '{call_id[:32]}'")
         entry["started_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        pid, is_child = self._resolve_child_host_pid(peer, pid)
         entry["pid"] = pid
-        if not peer or self.ppid_reader(pid) != peer:
+        if not is_child:
             entry["reason"] = "pid_not_a_child_of_caller"
             raise PermissionError("pid is not a child of the calling process")
         if self.call_placer is None:

@@ -58,6 +58,7 @@ from demo.security_monitor.app.governance.storage import GovernanceStorage
 
 ROOT = Path(__file__).resolve().parents[3]
 ENFORCER = ROOT / "demo/security_monitor/app/governance/os_layer/landlock_enforcer"
+SECCOMP = ROOT / "demo/security_monitor/app/governance/os_layer/seccomp_filter"
 SCENARIO_DIR = ROOT / "demo/data/evaluation_v3/scenarios"
 PATHS = ("old", "new")
 GRANT_TARGET = "input/appendix.txt"
@@ -269,7 +270,7 @@ def run_case(case: Case, base: Path, path: str, report: Report) -> None:
 
     # The same reads and writes, for real, under the compiled ruleset.
     (ws / "runtime" / "probes.json").write_text(json.dumps(probes))
-    r = subprocess.run([str(ENFORCER), "--rules", str(rules), "--mode", "enforce", "--",
+    r = subprocess.run([str(SECCOMP), str(ENFORCER), "--rules", str(rules), "--mode", "enforce", "--",
                         os.path.realpath(sys.executable), "-I", "-S", str(ws / "runtime/probe.py"),
                         str(ws / "runtime/probes.json")],
                        cwd=ws, capture_output=True, text=True, timeout=60)

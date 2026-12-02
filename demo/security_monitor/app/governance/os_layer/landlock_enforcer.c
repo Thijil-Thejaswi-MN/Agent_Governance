@@ -23,6 +23,8 @@
 #include <linux/landlock.h>
 #include <linux/prctl.h>
 #include <sched.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +33,12 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef KEYCTL_JOIN_SESSION_KEYRING
+#define KEYCTL_JOIN_SESSION_KEYRING 1
+#endif
 
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
@@ -87,6 +94,15 @@ static int add_net_rule(int ruleset_fd, __u64 port, __u64 access_mask) {
     return landlock_add_rule(ruleset_fd, LANDLOCK_RULE_NET_PORT, &attr, 0);
 }
 
+static volatile pid_t g_pidns_child = -1;
+
+static void forward_signal_to_child(int sig) {
+    pid_t c = g_pidns_child;
+    if (c > 0) {
+        kill(c, sig);
+    }
+}
+
 static int isolate_user_and_mounts(uid_t host_uid, gid_t host_gid, int enforce_mode, int simulate_fail) {
     if (simulate_fail) {
         errno = EPERM;
@@ -100,14 +116,18 @@ static int isolate_user_and_mounts(uid_t host_uid, gid_t host_gid, int enforce_m
         }
     }
 
-    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) {
-        if (enforce_mode) {
-            fprintf(stderr, "SECURITY_ERROR: unshare(CLONE_NEWUSER|CLONE_NEWNS) failed: %s. Aborting in ENFORCE mode.\n", strerror(errno));
-            return -1;
-        } else {
-            fprintf(stderr, "WARNING: unshare failed: %s. Continuing in OBSERVE mode (isolation_level=landlock_only).\n", strerror(errno));
-            setenv("GOVERNANCE_ISOLATION_LEVEL", "landlock_only", 1);
-            return 0;
+    int have_pidns = 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) != 0) {
+        have_pidns = 0;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) {
+            if (enforce_mode) {
+                fprintf(stderr, "SECURITY_ERROR: unshare(CLONE_NEWUSER|CLONE_NEWNS) failed: %s. Aborting in ENFORCE mode.\n", strerror(errno));
+                return -1;
+            } else {
+                fprintf(stderr, "WARNING: unshare failed: %s. Continuing in OBSERVE mode (isolation_level=landlock_only).\n", strerror(errno));
+                setenv("GOVERNANCE_ISOLATION_LEVEL", "landlock_only", 1);
+                return 0;
+            }
         }
     }
 
@@ -183,6 +203,43 @@ static int isolate_user_and_mounts(uid_t host_uid, gid_t host_gid, int enforce_m
     for (int i = 0; escape_bins[i]; i++) {
         if (stat(escape_bins[i], &st) == 0) {
             mount("/bin/false", escape_bins[i], NULL, MS_BIND, NULL);
+        }
+    }
+
+    // 3. SBX-4: Join a fresh session keyring before confinement (ignore EPERM if seccomp_filter already blocked keyctl).
+    if (syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, NULL) < 0 && errno != EPERM && enforce_mode) {
+        fprintf(stderr, "SECURITY_ERROR: failed to join fresh session keyring: %s\n", strerror(errno));
+        return -1;
+    }
+
+    // 4. SBX-6: Fork into the new PID namespace and mount /proc with hidepid=2.
+    if (have_pidns) {
+        pid_t child = fork();
+        if (child < 0) {
+            if (enforce_mode) {
+                fprintf(stderr, "SECURITY_ERROR: fork for PID namespace failed: %s\n", strerror(errno));
+                return -1;
+            }
+        } else if (child > 0) {
+            g_pidns_child = child;
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = forward_signal_to_child;
+            sigaction(SIGTERM, &sa, NULL);
+            sigaction(SIGINT, &sa, NULL);
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
+            if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
+            _exit(1);
+        } else {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2") != 0) {
+                if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 && enforce_mode) {
+                    fprintf(stderr, "SECURITY_ERROR: failed to mount /proc in PID namespace: %s\n", strerror(errno));
+                    return -1;
+                }
+            }
         }
     }
 
@@ -843,17 +900,26 @@ static int rules_main(int argc, char **argv) {
     }
     close(ruleset_fd);
 
-    /* SEC-1: ask the kernel whether this process can still create a Unix socket. Under the
-     * seccomp filter it must fail with EPERM; anything else is reported, and the launcher
-     * refuses the task in ENFORCE (fail closed). */
-    const char *unix_sock = "allowed";
-    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (probe >= 0) {
-        close(probe);
-    } else if (errno == EPERM) {
-        unix_sock = "denied";
-    } else {
-        unix_sock = "error";
+    /* SEC-1 / SBX-1 / SBX-5: ask the kernel whether this process can still create a Unix socket
+     * (including 64-bit high-bit domain variants). Under the seccomp filter every probe must fail
+     * with EPERM; in enforce mode refuse to exec if any probe is not denied. */
+    const char *unix_sock = "denied";
+    const uint64_t domains[] = {
+        (uint64_t)AF_UNIX,
+        (uint64_t)0x100000001ULL,
+        (uint64_t)0xffffffff00000001ULL,
+    };
+    for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
+        errno = 0;
+        long probe = syscall(SYS_socket, domains[i], SOCK_STREAM, 0);
+        if (probe >= 0) {
+            close((int)probe);
+            unix_sock = "allowed";
+            break;
+        } else if (errno != EPERM) {
+            unix_sock = "error";
+            break;
+        }
     }
 
     char status[640];
@@ -865,6 +931,12 @@ static int rules_main(int argc, char **argv) {
              abi >= 6 ? "true" : "false", read_seccomp_filter_count(), unix_sock, enforce_mode ? "enforce" : "observe",
              getpid());
     write_status(status_fd, status);
+
+    if (enforce_mode && strcmp(unix_sock, "denied") != 0) {
+        fprintf(stderr, "SECURITY_ERROR: Unix-socket creation probe returned '%s' (expected 'denied'); refusing exec in ENFORCE mode.\n",
+                unix_sock);
+        return 1;
+    }
 
     execvp(argv[cmd_idx], &argv[cmd_idx]);
     perror("execvp");

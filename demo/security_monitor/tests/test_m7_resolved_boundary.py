@@ -38,6 +38,7 @@ from demo.security_monitor.app.governance.resolved_boundary import (
 from demo.security_monitor.app.governance.storage import GovernanceStorage
 
 ENFORCER = Path(__file__).resolve().parents[1] / "app/governance/os_layer/landlock_enforcer"
+SECCOMP = Path(__file__).resolve().parents[1] / "app/governance/os_layer/seccomp_filter"
 PRESET_PROMPT = rm.PRESETS["summarise_csv"]["prompt"]
 
 
@@ -282,7 +283,7 @@ def test_bare_alias_refused_by_both_layers_on_the_m7_path(tmp_path: Path) -> Non
               "echo b > output/summary.txt && echo output_written; "
               "echo c > output/other.txt 2>/dev/null && echo other_written || echo other_denied; "
               "echo d > scratch/x 2>/dev/null && echo scratch_written || echo scratch_denied")
-    r = subprocess.run([str(ENFORCER), "--rules", str(rules), "--", "/bin/sh", "-c", script],
+    r = subprocess.run([str(SECCOMP), str(ENFORCER), "--rules", str(rules), "--", "/bin/sh", "-c", script],
                        cwd=ws, capture_output=True, text=True, timeout=30)
     for marker in ("root_denied", "output_written", "other_denied", "scratch_denied"):
         assert marker in r.stdout, (marker, r.stdout, r.stderr)

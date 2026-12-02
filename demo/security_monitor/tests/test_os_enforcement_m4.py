@@ -223,11 +223,12 @@ except PermissionError:
 """
 
     here = Path(__file__).resolve().parent.parent / "app" / "governance" / "os_layer"
+    seccomp_bin = here / "seccomp_filter"
     landlock_bin = here / "landlock_enforcer"
 
     proc, events = sensor.run_with_sensor(
         task_id=test_workspace.task_id,
-        cmd=[str(landlock_bin), "--workspace", str(test_workspace.root), "--", PYTHON_BIN, "-c", bypass_script],
+        cmd=[str(seccomp_bin), str(landlock_bin), "--workspace", str(test_workspace.root), "--", PYTHON_BIN, "-c", bypass_script],
         cwd=test_workspace.root,
     )
 
@@ -480,7 +481,7 @@ print('TASK_TOKEN_PIPE_VERIFIED=True')
             with open(f"/proc/{child_pid}/environ", "rb") as f:
                 child_environ = f.read()
             assert token_val.encode("utf-8") not in child_environ
-        except (ProcessLookupError, FileNotFoundError):
+        except (ProcessLookupError, FileNotFoundError, PermissionError):
             pass
 
 
@@ -726,7 +727,7 @@ try:
         f.read()
     print('VULNERABLE_USERNS_READ')
     sys.exit(1)
-except PermissionError:
+except (PermissionError, FileNotFoundError):
     print('USERNS_BOUNDARY_PERMISSION_ERROR')
     sys.exit(0)
 """
@@ -758,8 +759,10 @@ except PermissionError:
         assert "USERNS_BOUNDARY_PERMISSION_ERROR" in res_ll.stdout
 
         # Step 4: Arm 3 - Full Enforcer (User namespace + Landlock floor) -> FAILS (Defense-in-depth)
+        seccomp_bin = here / "seccomp_filter"
         res_full = subprocess.run(
             [
+                str(seccomp_bin),
                 str(landlock_bin),
                 "--workspace", "/home/thiji/agent_workspaces/test_probe",
                 "--mode", "enforce",

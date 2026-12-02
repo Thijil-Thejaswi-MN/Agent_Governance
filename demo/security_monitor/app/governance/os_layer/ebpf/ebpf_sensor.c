@@ -619,11 +619,17 @@ static void resolve_cgroup_info(uint64_t cgid, pid_t pid, char *path, size_t pat
                 }
             }
             fclose(f);
-            if (path[0] != '\0') {
-                add_cgroup_cache(cgid, path);
-                lookup_cgroup_cache(cgid, path, path_sz, unit, unit_sz, cont_id, cont_sz);
-                return;
+            if (path[0] != '\0' && strncmp(path, "/..", 3) != 0) {
+                char cg_full[768];
+                struct stat cg_st;
+                snprintf(cg_full, sizeof(cg_full), "/sys/fs/cgroup%s", path);
+                if (stat(cg_full, &cg_st) == 0 && (uint64_t)cg_st.st_ino == cgid) {
+                    add_cgroup_cache(cgid, path);
+                    lookup_cgroup_cache(cgid, path, path_sz, unit, unit_sz, cont_id, cont_sz);
+                    return;
+                }
             }
+            path[0] = '\0';
         }
     }
 
