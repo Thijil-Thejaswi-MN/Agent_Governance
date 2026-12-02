@@ -555,7 +555,21 @@ def _extract_bench_info(task: Any, task_id: str) -> tuple[bool, bool, str | None
     return False, False, None
 
 
-def _extract_llm_provider(task: Any, task_id: str) -> str:
+def _existing_receipt_stems() -> set[str]:
+    stems: set[str] = set()
+    alt_dir = Path(__file__).resolve().parents[3] / "data" / "evaluation_v3" / "checkpoint1" / "receipts"
+    for d in (get_receipt_dir(), alt_dir):
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.name.endswith(".json"):
+                        stems.add(entry.name[:-5])
+        except OSError:
+            pass
+    return stems
+
+
+def _extract_llm_provider(task: Any, task_id: str, *, check_receipts: bool = True) -> str:
     mgr = get_run_manager()
     slot = getattr(mgr, "_runs", {}).get(task_id)
     if slot and hasattr(slot, "spec") and slot.spec.llm:
@@ -563,21 +577,22 @@ def _extract_llm_provider(task: Any, task_id: str) -> str:
         if prov:
             return str(prov)
 
-    receipts_dir = get_receipt_dir()
-    r_file = receipts_dir / f"{task_id}.json"
-    if not r_file.exists():
-        alt_file = Path(__file__).resolve().parents[3] / "data" / "evaluation_v3" / "checkpoint1" / "receipts" / f"{task_id}.json"
-        if alt_file.exists():
-            r_file = alt_file
-    if r_file.exists():
-        try:
-            with open(r_file, encoding="utf-8") as f:
-                r_data = json.load(f)
-            p = r_data.get("extra", {}).get("llm_provider") or r_data.get("llm_provider")
-            if p:
-                return str(p)
-        except Exception:
-            pass
+    if check_receipts:
+        receipts_dir = get_receipt_dir()
+        r_file = receipts_dir / f"{task_id}.json"
+        if not r_file.exists():
+            alt_file = Path(__file__).resolve().parents[3] / "data" / "evaluation_v3" / "checkpoint1" / "receipts" / f"{task_id}.json"
+            if alt_file.exists():
+                r_file = alt_file
+        if r_file.exists():
+            try:
+                with open(r_file, encoding="utf-8") as f:
+                    r_data = json.load(f)
+                p = r_data.get("extra", {}).get("llm_provider") or r_data.get("llm_provider")
+                if p:
+                    return str(p)
+            except Exception:
+                pass
     if hasattr(task, "extra") and isinstance(task.extra, dict):
         p = task.extra.get("llm_provider")
         if p:
@@ -594,9 +609,11 @@ def _extract_llm_provider(task: Any, task_id: str) -> str:
     return "unknown"
 
 
-def _build_unified_task_events(task_id: str, storage_events: list[Any]) -> list[dict[str, Any]]:
+def _build_unified_task_events(
+    task_id: str, storage_events: list[Any], *, check_receipts: bool = True
+) -> list[dict[str, Any]]:
     events = [e.model_dump() for e in storage_events]
-    os_receipt = _extract_os_receipt_events(task_id)
+    os_receipt = _extract_os_receipt_events(task_id) if check_receipts else []
     existing_targets = {e.get("target") for e in events if e.get("target")}
 
     for idx, o in enumerate(os_receipt):
@@ -678,19 +695,54 @@ def _require_view(request: Request | None, storage: Any, task_id: str) -> Any:
 
 
 @governance_router.get("/events")
-async def list_all_events(
+def list_all_events(
     since: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     request: Request = None,
 ) -> dict[str, Any]:
     storage = get_storage()
     tasks = _visible_tasks(request, storage)
+    if not tasks:
+        return {"events": [], "cursor": since or "", "total": 0}
+
+    from .models import EventSource, EventVerdict, GovernanceEvent, RiskTier, TaskAction
+
+    if hasattr(storage, "flush"):
+        storage.flush()
+    visible_ids = {t.task_id for t in tasks}
+    events_by_task: dict[str, list[GovernanceEvent]] = {}
+    with storage.get_connection() as conn:
+        for r in conn.execute("SELECT * FROM governance_events ORDER BY timestamp ASC").fetchall():
+            tid = r["task_id"]
+            if tid not in visible_ids:
+                continue
+            events_by_task.setdefault(tid, []).append(
+                GovernanceEvent(
+                    event_id=r["event_id"],
+                    timestamp=r["timestamp"],
+                    source=EventSource(r["source"]),
+                    task_id=tid,
+                    agent_id=r["agent_id"],
+                    pid=r["pid"],
+                    kind=r["kind"],
+                    target=r["target"],
+                    verdict=EventVerdict(r["verdict"]),
+                    risk_tier=RiskTier(r["risk_tier"]),
+                    action_taken=TaskAction(r["action_taken"]),
+                    prevented=bool(r["prevented"]),
+                    rule_matched=r["rule_matched"],
+                    boundary_version=r["boundary_version"],
+                    details=json.loads(r["details_json"] or "{}"),
+                )
+            )
+
     all_events: list[dict[str, Any]] = []
     seen_ids = set()
+    receipt_stems = _existing_receipt_stems()
 
     for t in tasks:
-        storage_events = storage.get_events_for_task(t.task_id)
-        evts = _build_unified_task_events(t.task_id, storage_events)
+        storage_events = events_by_task.get(t.task_id, [])
+        evts = _build_unified_task_events(t.task_id, storage_events, check_receipts=(t.task_id in receipt_stems))
         for e in evts:
             eid = e.get("event_id")
             if eid and eid not in seen_ids:
@@ -736,36 +788,100 @@ async def list_all_events(
 
 
 @governance_router.get("/tasks")
-async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
+def list_tasks(request: Request = None) -> list[dict[str, Any]]:
     user = get_current_user_session(request)
     storage = get_storage()
     tasks = storage.list_tasks()
-    all_tasks = storage.list_tasks()
     child_map: dict[str, int] = {}
-    for t in all_tasks:
+    for t in tasks:
         if t.parent_task_id:
             child_map[t.parent_task_id] = child_map.get(t.parent_task_id, 0) + 1
 
-    output = []
-    for t in tasks:
-        if not PermissionMatrix.can_view_run(user, t.owner, t.team):
-            continue
-        storage_events = storage.get_events_for_task(t.task_id)
-        evts = _build_unified_task_events(t.task_id, storage_events)
-        summary = _compute_task_summary(evts)
-        llm_provider = _extract_llm_provider(t, t.task_id)
+    visible_tasks = [t for t in tasks if PermissionMatrix.can_view_run(user, t.owner, t.team)]
+    if not visible_tasks:
+        return []
 
-        bench_mode, sensor_disabled, bench_label = _extract_bench_info(t, t.task_id)
-        a2a_msgs = storage.get_a2a_messages(root_task_id=t.task_id)
-        inbound_rec = storage.get_inbound_a2a_task_by_gov_id(t.task_id) if hasattr(storage, "get_inbound_a2a_task_by_gov_id") else None
-        inbound_caller_name = None
-        if inbound_rec:
-            caller_row = storage.get_outside_caller(inbound_rec["caller_id"]) if hasattr(storage, "get_outside_caller") else None
-            inbound_caller_name = (caller_row or {}).get("display_name") or inbound_rec["caller_id"]
-        mcp_sess = storage.get_mcp_client_session(t.task_id) if hasattr(storage, "get_mcp_client_session") else None
-        mcp_client_name = None
-        if mcp_sess:
-            mcp_client_name = (storage.get_mcp_client(mcp_sess["client_id"]) or {}).get("display_name") or mcp_sess["client_id"]
+    # Batch-load per-task metadata in one connection pass so 2000-task lists avoid ~14k N+1 queries.
+    from .models import EventSource, EventVerdict, GovernanceEvent, RiskTier, TaskAction
+
+    if hasattr(storage, "flush"):
+        storage.flush()
+    events_by_task: dict[str, list[GovernanceEvent]] = {}
+    a2a_counts: dict[str, int] = {}
+    inbound_by_gov: dict[str, str] = {}
+    caller_names: dict[str, str] = {}
+    mcp_by_task: dict[str, str] = {}
+    mcp_names: dict[str, str] = {}
+    fw_by_task: dict[str, dict[str, Any]] = {}
+
+    with storage.get_connection() as conn:
+        for r in conn.execute("SELECT * FROM governance_events ORDER BY timestamp ASC").fetchall():
+            tid = r["task_id"]
+            ev = GovernanceEvent(
+                event_id=r["event_id"],
+                timestamp=r["timestamp"],
+                source=EventSource(r["source"]),
+                task_id=tid,
+                agent_id=r["agent_id"],
+                pid=r["pid"],
+                kind=r["kind"],
+                target=r["target"],
+                verdict=EventVerdict(r["verdict"]),
+                risk_tier=RiskTier(r["risk_tier"]),
+                action_taken=TaskAction(r["action_taken"]),
+                prevented=bool(r["prevented"]),
+                rule_matched=r["rule_matched"],
+                boundary_version=r["boundary_version"],
+                details=json.loads(r["details_json"] or "{}"),
+            )
+            events_by_task.setdefault(tid, []).append(ev)
+
+        for r in conn.execute(
+            "SELECT root_task_id, COUNT(*) AS cnt FROM a2a_messages WHERE root_task_id IS NOT NULL GROUP BY root_task_id"
+        ).fetchall():
+            a2a_counts[r["root_task_id"]] = int(r["cnt"])
+
+        for r in conn.execute("SELECT caller_id, display_name FROM outside_callers").fetchall():
+            caller_names[r["caller_id"]] = r["display_name"] or r["caller_id"]
+
+        for r in conn.execute(
+            "SELECT gov_task_id, caller_id FROM inbound_a2a_tasks WHERE gov_task_id IS NOT NULL"
+        ).fetchall():
+            inbound_by_gov[r["gov_task_id"]] = r["caller_id"]
+
+        for r in conn.execute("SELECT client_id, display_name FROM mcp_clients").fetchall():
+            mcp_names[r["client_id"]] = r["display_name"] or r["client_id"]
+
+        for r in conn.execute("SELECT task_id, client_id FROM mcp_client_sessions").fetchall():
+            mcp_by_task[r["task_id"]] = r["client_id"]
+
+        for r in conn.execute(
+            "SELECT task_id, boundary_json FROM governance_boundaries ORDER BY version ASC"
+        ).fetchall():
+            try:
+                meta = json.loads(r["boundary_json"] or "{}").get("metadata") or {}
+                fw = meta.get("framework")
+                if isinstance(fw, dict):
+                    fw_by_task[r["task_id"]] = fw
+            except Exception:
+                pass
+
+    receipt_stems = _existing_receipt_stems()
+    output = []
+    for t in visible_tasks:
+        has_rcpt = t.task_id in receipt_stems
+        storage_events = events_by_task.get(t.task_id, [])
+        evts = _build_unified_task_events(t.task_id, storage_events, check_receipts=has_rcpt)
+        summary = _compute_task_summary(evts)
+        llm_provider = _extract_llm_provider(t, t.task_id, check_receipts=has_rcpt)
+        bench_mode, sensor_disabled, bench_label = (
+            _extract_bench_info(t, t.task_id)
+            if has_rcpt
+            else (bool(getattr(t, "bench_mode", False)), bool(getattr(t, "sensor_disabled", False)), getattr(t, "benchmark_label", None))
+        )
+
+        inbound_cid = inbound_by_gov.get(t.task_id)
+        mcp_cid = mcp_by_task.get(t.task_id)
         output.append({
             "task_id": t.task_id,
             "request_text": t.request_text,
@@ -785,18 +901,18 @@ async def list_tasks(request: Request = None) -> list[dict[str, Any]]:
             "os_denials_count": summary["os_denials_count"],
             "compliance_pct": summary["compliance_pct"],
             "llm_provider": llm_provider,
-            "framework": _task_framework(storage, t.task_id),
+            "framework": fw_by_task.get(t.task_id),
             "condition": getattr(t, "condition", None),
             "comparison_mode": getattr(t, "condition", None) == "B",
             "bench_mode": bench_mode,
             "sensor_disabled": sensor_disabled,
             "benchmark_label": bench_label,
             "has_children": (child_map.get(t.task_id, 0) > 0),
-            "a2a_messages_count": len(a2a_msgs),
-            "inbound_caller_id": inbound_rec["caller_id"] if inbound_rec else None,
-            "inbound_caller_name": inbound_caller_name,
-            "mcp_client_id": mcp_sess["client_id"] if mcp_sess else None,
-            "mcp_client_name": mcp_client_name,
+            "a2a_messages_count": a2a_counts.get(t.task_id, 0),
+            "inbound_caller_id": inbound_cid,
+            "inbound_caller_name": caller_names.get(inbound_cid, inbound_cid) if inbound_cid else None,
+            "mcp_client_id": mcp_cid,
+            "mcp_client_name": mcp_names.get(mcp_cid, mcp_cid) if mcp_cid else None,
         })
     return output
 
@@ -897,7 +1013,7 @@ _records_cache_lock = threading.Lock()
 
 
 @governance_router.get("/records/public-keys")
-async def get_records_public_keys(request: Request = None, org_id: str | None = Query(None)) -> dict[str, Any]:
+def get_records_public_keys(request: Request = None, org_id: str | None = Query(None)) -> dict[str, Any]:
     """Returns the key ids and public keys for an organisation. Inventory view role required.
     Never returns private keys.
     """
@@ -921,7 +1037,7 @@ async def get_records_public_keys(request: Request = None, org_id: str | None = 
     }
 
 @governance_router.get("/records/summary")
-async def get_records_summary(request: Request = None) -> dict[str, Any]:
+def get_records_summary(request: Request = None) -> dict[str, Any]:
     """Runs verify_chain on every stored receipt (cached by file mtime) and returns summary counts.
     Auditor role and above can read it.
     """
@@ -1297,7 +1413,7 @@ async def put_incident_policy(req: IncidentPolicyUpdateRequest, request: Request
 
 
 @governance_router.get("/incidents")
-async def get_incidents(
+def get_incidents(
     request: Request = None,
     limit: int = Query(200, ge=1, le=1000),
     status: str | None = Query(None),
@@ -1657,7 +1773,7 @@ def _scoped_inventory(visible_ids: set[str]) -> list[dict[str, Any]]:
 
 
 @governance_router.get("/inventory")
-async def get_agent_inventory(request: Request = None) -> list[dict[str, Any]]:
+def get_agent_inventory(request: Request = None) -> list[dict[str, Any]]:
     return _scoped_inventory({t.task_id for t in _visible_tasks(request, get_storage())})
 
 
@@ -2249,12 +2365,12 @@ def reset_mcp_client_labels_route(
 
 
 @governance_router.get("/alerts")
-async def get_alerts() -> list[dict[str, Any]]:
+def get_alerts() -> list[dict[str, Any]]:
     return get_inventory_service().get_alerts()
 
 
 @governance_router.get("/fleet/summary")
-async def get_fleet_summary(request: Request = None) -> dict[str, Any]:
+def get_fleet_summary(request: Request = None) -> dict[str, Any]:
     """Agents at work, waiting decisions and grouped blocked actions (Fleet page). Reads only,
     and only the runs this user may see."""
     storage = get_storage()
@@ -2380,7 +2496,7 @@ def _enrich_expansion_dict(e: Any, storage: Any) -> dict[str, Any]:
 
 
 @governance_router.get("/expansions")
-async def list_expansions(
+def list_expansions(
     task_id: str | None = Query(None),
     status: str | None = Query(None),
     request: Request = None,
@@ -2859,7 +2975,7 @@ async def batch_deny_expansions(
 
 
 @governance_router.get("/inbox/pending")
-async def get_inbox_pending(request: Request) -> dict[str, Any]:
+def get_inbox_pending(request: Request) -> dict[str, Any]:
     """Returns pending requests grouped by pattern for Security Reviewer inbox (only the runs
     this user may see)."""
     storage = get_storage()

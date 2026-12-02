@@ -337,3 +337,162 @@ def test_incident_metrics_threshold_and_medians(tmp_path: Path) -> None:
     assert m5["time_to_contain_s"]["median"] == 22.0
     assert m5["time_to_resolve_s"]["median"] == 32.0
     assert m5["trigger_to_frozen_ms"]["median"] == 17.0
+
+
+def test_real_fail_closed_freeze_nonblocking_with_hanging_webhook_and_closed_syslog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real governed task fail-closed freeze stays fast while SiemSender hangs on webhook and hits closed syslog TCP."""
+    import socket
+    import statistics
+    import threading
+    from app.governance import launcher as launcher_mod
+    from app.governance.launcher import TaskLauncher, TaskSpec, default_workspace_base
+    from app.governance.os_layer import cgroup_ctl
+
+    c_errs = TaskLauncher.check_condition_c_support()
+    if c_errs:
+        pytest.skip(f"Condition C OS support unavailable: {c_errs}")
+
+    monkeypatch.setattr(launcher_mod, "INCIDENT_HOLD_S", 0.8)
+    monkeypatch.setenv("INCIDENT_WEBHOOK_SECRET", "freeze-bench-secret")
+
+    # Blackhole socket: accepts TCP connections and never responds until closed.
+    blackhole = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blackhole.bind(("127.0.0.1", 0))
+    blackhole.listen(16)
+    blackhole_port = blackhole.getsockname()[1]
+    accepted_conns: list[socket.socket] = []
+    stop_bh = threading.Event()
+
+    def _accept_loop() -> None:
+        blackhole.settimeout(0.1)
+        while not stop_bh.is_set():
+            try:
+                conn, _ = blackhole.accept()
+                accepted_conns.append(conn)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    bh_thread = threading.Thread(target=_accept_loop, daemon=True)
+    bh_thread.start()
+
+    probe = LocalSiemReceiver(secret="freeze-bench-secret", quiet=True)
+    closed_syslog_port = probe.tcp_port
+    probe.stop()
+
+    def _run_freeze_once(with_sinks: bool, idx: int) -> tuple[float, GovernanceStorage]:
+        run_dir = tmp_path / f"run_{'sinks' if with_sinks else 'none'}_{idx}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        st = GovernanceStorage(db_path=str(run_dir / "gov.db"))
+        sender: SiemSender | None = None
+        if with_sinks:
+            st.save_siem_sink(
+                "webhook",
+                enabled=True,
+                config={"url": f"http://127.0.0.1:{blackhole_port}/hook"},
+                updated_by="admin",
+            )
+            st.save_siem_sink(
+                "syslog",
+                enabled=True,
+                config={"protocol": "tcp", "host": "127.0.0.1", "port": closed_syslog_port},
+                updated_by="admin",
+            )
+            sender = SiemSender(st, poll_interval_s=0.05)
+            sender.start()
+
+        ws_base = default_workspace_base()
+        ws_base.mkdir(parents=True, exist_ok=True)
+        lc = TaskLauncher(st, workspace_base=ws_base, receipts_dir=run_dir / "receipts")
+        spec = TaskSpec(
+            prompt="Sleep until frozen",
+            agent_id="m6_agent",
+            requester="alice",
+            condition="C",
+            enforcement_mode="ENFORCE",
+            llm={"provider": "scripted", "steps": [{"tool": "run_command", "args": {"command": "sleep 20"}}, {"final": "done"}]},
+            declared_tools=["run_command"],
+            files_read=["input/*"],
+            output_targets=["output/*"],
+            timeout_s=20.0,
+            freeze_timeout_s=0.4,
+        )
+        box: dict[str, Any] = {}
+        t_task = threading.Thread(target=lambda: box.update(res=lc.run(spec)), daemon=True)
+        t_task.start()
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                cg = lc.live.get("cgroup")
+                rpc = lc.live.get("rpc")
+                if cg and rpc and rpc.call_counts.get("run_command_check") and cgroup_ctl.cgroup_pids(cg):
+                    break
+                time.sleep(0.05)
+            assert lc.live.get("cgroup"), "task cgroup did not become live"
+            t0 = time.monotonic()
+            lc._freeze_now("sensor_exited_early", {"reason": "siem_nonblocking_test"})
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert cgroup_ctl.is_frozen(lc.live["cgroup"])
+            return elapsed_ms, st
+        finally:
+            if sender is not None:
+                sender.stop(timeout_s=0.5)
+            t_task.join(timeout=10.0)
+
+    try:
+        no_sink_times: list[float] = []
+        sink_times: list[float] = []
+        last_storage: GovernanceStorage | None = None
+        for i in range(5):
+            ms, _ = _run_freeze_once(False, i)
+            no_sink_times.append(ms)
+        for i in range(5):
+            ms, last_storage = _run_freeze_once(True, i)
+            sink_times.append(ms)
+
+        med_none = statistics.median(no_sink_times)
+        med_sinks = statistics.median(sink_times)
+        print(f"FREEZE_MEDIANS no_sinks={med_none:.2f}ms ({no_sink_times}) with_sinks={med_sinks:.2f}ms ({sink_times})")
+        assert med_sinks < 1000.0
+        assert med_sinks <= max(med_none * 3.0, med_none + 150.0)
+
+        # Now point the last run's webhook at a live LocalSiemReceiver and verify delivery!
+        assert last_storage is not None
+        recv = LocalSiemReceiver(secret="freeze-bench-secret", quiet=True)
+        recv.start()
+        try:
+            last_storage.save_siem_sink(
+                "webhook",
+                enabled=True,
+                config={"url": f"http://127.0.0.1:{recv.http_port}/hook"},
+                updated_by="admin",
+            )
+            last_storage.save_siem_sink(
+                "syslog",
+                enabled=True,
+                config={"protocol": "tcp", "host": "127.0.0.1", "port": recv.tcp_port},
+                updated_by="admin",
+            )
+            SiemSender(last_storage).deliver_once(now_epoch=time.time() + 60.0)
+            time.sleep(0.05)
+            wh_events = [e for e in recv.state.events if e.get("transport") == "webhook"]
+            tcp_events = [e for e in recv.state.events if e.get("protocol") == "tcp"]
+            assert any(e["payload"]["event_type"] == "incident.opened" for e in wh_events)
+            assert any(e["payload"]["event_type"] == "incident.opened" for e in tcp_events)
+        finally:
+            recv.stop()
+    finally:
+        stop_bh.set()
+        for c in accepted_conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+        try:
+            blackhole.close()
+        except Exception:
+            pass
+        bh_thread.join(timeout=1.0)

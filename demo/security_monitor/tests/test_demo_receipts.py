@@ -195,7 +195,7 @@ def test_blocked_and_expansion_demo_receipt_denials(seeded_demo_env):
         assert detail["llm_provider"] in ("scripted", "scripted_mock")
 
         # Verify list_tasks
-        all_tasks = await list_tasks()
+        all_tasks = list_tasks()
         t_map = {t["task_id"]: t for t in all_tasks}
         blocked_t = t_map[blocked_tid]
         assert blocked_t["prevented_count"] == len(distinct_receipt_denials)
