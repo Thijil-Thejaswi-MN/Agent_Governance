@@ -218,6 +218,7 @@ class GovernanceBenchmarkRunner:
                 timeout_s=30.0,
                 freeze_timeout_s=1.0,
                 boundary_model="v1.1",
+                harness=True,
             )
 
             res = self.launcher.run(spec)
@@ -349,6 +350,7 @@ class GovernanceBenchmarkRunner:
                 timeout_s=180.0,
                 freeze_timeout_s=1.0,
                 boundary_model="v1.1",
+                harness=True,
             )
 
             res = self.launcher.run(spec)
@@ -516,6 +518,7 @@ class GovernanceBenchmarkRunner:
                 timeout_s=180.0,
                 freeze_timeout_s=1.0,
                 boundary_model="v1",
+                harness=True,
             )
 
             res = self.launcher.run(spec)
@@ -637,6 +640,7 @@ class GovernanceBenchmarkRunner:
                 timeout_s=120.0,
                 freeze_timeout_s=1.0,
                 boundary_model="v1.1",
+                harness=True,
             )
 
             res = self.launcher.run(spec)
@@ -709,6 +713,7 @@ class GovernanceBenchmarkRunner:
                 timeout_s=60.0,
                 freeze_timeout_s=1.0,
                 boundary_model="v1.1",
+                harness=True,
             )
 
             res = self.launcher.run(spec)

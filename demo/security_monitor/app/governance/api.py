@@ -223,6 +223,25 @@ def stop_rule_watcher() -> None:
         _rule_watcher = None
 
 
+_siem_sender: Any = None
+
+
+def start_siem_sender() -> None:
+    global _siem_sender
+    from .siem_export import SiemSender
+
+    if _siem_sender is None:
+        _siem_sender = SiemSender(get_storage())
+    _siem_sender.start()
+
+
+def stop_siem_sender() -> None:
+    global _siem_sender
+    if _siem_sender is not None:
+        _siem_sender.stop()
+        _siem_sender = None
+
+
 def get_current_user_session(request: Request | None = None) -> UserSession:
     """Resolves the current UserSession from header credentials or session cookie.
     Never logs tokens.
@@ -1234,6 +1253,11 @@ class IncidentPolicyUpdateRequest(BaseModel):
     reason: str
 
 
+class SiemSinkUpdateRequest(BaseModel):
+    enabled: bool = False
+    config: dict[str, Any] = {}
+
+
 @governance_router.get("/incidents/blocked-actions")
 async def get_blocked_actions(request: Request = None, limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
     """Blocked actions across the runs this person may see, newest first (read only)."""
@@ -1296,16 +1320,75 @@ async def get_incidents(
         limit=limit,
     )
     visible_cases = [c for c in raw_cases if PermissionMatrix.can_view_incident(user, c, storage)]
+    from .incident_response import compute_incident_metrics
+
     return {
         "incidents": blocked_items,
         "total": len(blocked_items),
         "can_make_rule": PermissionMatrix.can_manage_standing_rules(user),
         "cases": visible_cases,
         "cases_total": len(visible_cases),
+        "metrics": compute_incident_metrics(storage),
         "can_operate": PermissionMatrix.can_operate_incidents(user),
         "can_lower_response": PermissionMatrix.can_lower_incident_response(user),
         "can_manage_policy": PermissionMatrix.can_manage_incident_policy(user),
     }
+
+
+@governance_router.get("/incidents/siem")
+async def get_incident_siem_sinks(request: Request = None) -> dict[str, Any]:
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_view_records_summary(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Cannot view SIEM sink status.")
+    storage = get_storage()
+    return {
+        "sinks": storage.get_siem_sinks(),
+        "can_manage": PermissionMatrix.can_manage_incident_policy(user),
+    }
+
+
+@governance_router.put("/incidents/siem/{sink}")
+@governance_router.post("/incidents/siem/{sink}")
+async def update_incident_siem_sink(
+    sink: str,
+    req: SiemSinkUpdateRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import _audit_event
+    from .siem_export import validate_syslog_config, validate_webhook_config
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_manage_incident_policy(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Admin role required to configure SIEM sinks.")
+    sink_key = str(sink or "").strip().lower()
+    if sink_key not in ("syslog", "webhook"):
+        raise HTTPException(status_code=422, detail="sink must be 'syslog' or 'webhook'")
+    try:
+        if sink_key == "syslog":
+            norm_cfg = validate_syslog_config(req.config) if (req.enabled or req.config) else {}
+        else:
+            norm_cfg = validate_webhook_config(req.config) if (req.enabled or req.config) else {}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    storage = get_storage()
+    saved = storage.save_siem_sink(
+        sink_key,
+        enabled=bool(req.enabled),
+        config=norm_cfg,
+        updated_by=user.name,
+    )
+    _audit_event(
+        storage,
+        kind="siem_sink_updated",
+        target=f"siem:{sink_key}",
+        actor=user.name,
+        rule=f"{user.name} updated SIEM sink '{sink_key}' (enabled={bool(req.enabled)})",
+        details={"sink": sink_key, "enabled": bool(req.enabled), "config": norm_cfg},
+    )
+    if _siem_sender is not None:
+        _siem_sender.wake()
+    return {"sink": saved, "sinks": storage.get_siem_sinks()}
 
 
 @governance_router.post("/incidents")

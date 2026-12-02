@@ -942,9 +942,26 @@ def test_terminate_revokes_delegation_tokens_and_receipt_lists_incidents(isolate
 def test_conditions_a_p_w_disable_incident_response() -> None:
     for cond in ("A", "P", "W"):
         assert ir_mod.is_incident_response_enabled(condition=cond, requester="alice") is False
-    assert ir_mod.is_incident_response_enabled(condition="C", requester="eval_harness") is False
-    assert ir_mod.is_incident_response_enabled(condition="C", requester="scale_test_operator") is False
+        assert ir_mod.is_freeze_hold_enabled(condition=cond, harness=False) is False
+    # Condition C enables incident response even when requester/owner is named eval_harness or scale_test_operator.
+    assert ir_mod.is_incident_response_enabled(condition="C", requester="eval_harness") is True
+    assert ir_mod.is_incident_response_enabled(condition="C", requester="scale_test_operator") is True
     assert ir_mod.is_incident_response_enabled(condition="C", requester="alice") is True
+    # Only the explicit harness flag disables freeze holding while keeping incident response active in C.
+    assert ir_mod.is_freeze_hold_enabled(condition="C", harness=True) is False
+    assert ir_mod.is_freeze_hold_enabled(condition="C", harness=False) is True
+
+
+def test_console_task_owned_by_eval_harness_still_gets_incidents_and_holding(isolated_api) -> None:
+    storage, _ = isolated_api
+    task, _ = _submit_task(storage, "Work", "planner", "/tmp/ws", condition="C", owner="eval_harness")
+    task.requested_by = "eval_harness"
+    storage.save_task(task)
+    for i in range(3):
+        _record_blocked_evt(storage, task.task_id, target=f"secret_{i}.txt")
+    inc = ir_mod.get_open_incident(storage, f"task_tree:{task.task_id}")
+    assert inc is not None and inc["response_level"] == "restrict"
+    assert ir_mod.is_freeze_hold_enabled(condition=task.condition, harness=False) is True
 
 
 @linux_only

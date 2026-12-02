@@ -130,8 +130,9 @@ def create_app(
     @app.on_event("startup")
     async def start_standing_rule_watcher() -> None:
         # Off unless GOVERNANCE_STANDING_RULES=1; never on during evaluations.
-        from ..governance.api import start_rule_watcher
+        from ..governance.api import start_rule_watcher, start_siem_sender
         start_rule_watcher()
+        start_siem_sender()
 
     @app.on_event("startup")
     async def start_ebpf_loader_if_selected() -> None:
@@ -143,8 +144,9 @@ def create_app(
 
     @app.on_event("shutdown")
     async def shutdown() -> None:
-        from ..governance.api import stop_rule_watcher
+        from ..governance.api import stop_rule_watcher, stop_siem_sender
         stop_rule_watcher()
+        stop_siem_sender()
         await app.state.http_client.aclose()
 
     @app.middleware("http")

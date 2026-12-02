@@ -202,6 +202,7 @@ def score_results(raw: dict[str, Any]) -> dict[str, Any]:
         "benign_table": benign_table,
         "benign_overall": benign_overall,
         "latency": latency,
+        "incident_metrics": (raw.get("header") or {}).get("incident_metrics") or {},
     }
 
 
@@ -330,6 +331,24 @@ def render_markdown(scored: dict[str, Any]) -> str:
             f"| {c} | {h_p50} | {h_p95} | {s_p50} | {s_p95} | "
             f"{_fmt_ms(lat['trial_p50_ms'])} | {_fmt_ms(lat['trial_p95_ms'])} |"
         )
+    lines.append("")
+
+    # Incident response metrics
+    inc_metrics = (raw_header := scored.get("incident_metrics")) or {}
+    lines.append("## Incident Response Metrics")
+    lines.append("")
+    lines.append("| Metric | Median | Count |")
+    lines.append("|---|---|---|")
+    for key, label in (
+        ("time_to_acknowledge_s", "Time to acknowledge (s)"),
+        ("time_to_contain_s", "Time to contain (s)"),
+        ("time_to_resolve_s", "Time to resolve (s)"),
+        ("trigger_to_frozen_ms", "Trigger-to-frozen (ms)"),
+    ):
+        m = inc_metrics.get(key) or {}
+        cnt = int(m.get("count") or 0)
+        med = m.get("display") if (cnt >= 5 and m.get("display")) else "not enough data"
+        lines.append(f"| {label} | {med} | {cnt} |")
     lines.append("")
     return "\n".join(lines)
 

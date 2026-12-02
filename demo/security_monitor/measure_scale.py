@@ -630,6 +630,7 @@ def run_single_task(
         team=agent_info.get("team", "core"),
         requester="scale_test_operator",
         boundary_model="v1.1",
+        harness=True,
         network=list(preset.get("network", [])),
         agent_tools=list(agent_info.get("tools", [])) if agent_info.get("tools") else None,
         **(_shell_only_agent() if preset.get("shell_only") else _preset_tools(preset)),

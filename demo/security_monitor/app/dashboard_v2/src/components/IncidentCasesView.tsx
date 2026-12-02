@@ -4,9 +4,11 @@ import { api } from '../api/client';
 import {
   IncidentCase,
   IncidentCaseDetail,
+  IncidentMetrics,
   IncidentResponseLevel,
   IncidentSeverity,
   IncidentStatus,
+  SiemSinkStatus,
 } from '../types';
 import { Button } from './ui/Button';
 import { StatusPill } from './ui/StatusPill';
@@ -63,6 +65,16 @@ export const IncidentCasesView: React.FC<IncidentCasesViewProps> = ({ selectedIn
   const [statusInput, setStatusInput] = useState<IncidentStatus>('open');
   const [pendingLevel, setPendingLevel] = useState<IncidentResponseLevel | null>(null);
   const [levelReason, setLevelReason] = useState('');
+  const [metrics, setMetrics] = useState<IncidentMetrics | null>(null);
+  const [siemSinks, setSiemSinks] = useState<{ syslog: SiemSinkStatus; webhook: SiemSinkStatus } | null>(null);
+  const [canManageSiem, setCanManageSiem] = useState(false);
+  const [siemErr, setSiemErr] = useState<string | null>(null);
+  const [siemBusy, setSiemBusy] = useState(false);
+  const [syslogHost, setSyslogHost] = useState('');
+  const [syslogPort, setSyslogPort] = useState('514');
+  const [syslogProto, setSyslogProto] = useState<'udp' | 'tcp'>('udp');
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookSecretPath, setWebhookSecretPath] = useState('');
 
   const loadCases = useCallback(async () => {
     setLoading(true);
@@ -74,6 +86,7 @@ export const IncidentCasesView: React.FC<IncidentCasesViewProps> = ({ selectedIn
         assignee: assigneeFilter.trim() || undefined,
       });
       setCases(res.cases || []);
+      setMetrics(res.metrics || null);
       setErr(null);
     } catch (e: any) {
       setErr(e?.message || 'Could not load incident cases.');
@@ -82,9 +95,50 @@ export const IncidentCasesView: React.FC<IncidentCasesViewProps> = ({ selectedIn
     }
   }, [statusFilter, severityFilter, subjectFilter, assigneeFilter]);
 
+  const loadSiem = useCallback(async () => {
+    try {
+      const res = await api.getSiemSinks();
+      setSiemSinks(res.sinks);
+      setCanManageSiem(Boolean(res.can_manage));
+      if (res.sinks.syslog?.config) {
+        if (res.sinks.syslog.config.host) setSyslogHost(String(res.sinks.syslog.config.host));
+        if (res.sinks.syslog.config.port) setSyslogPort(String(res.sinks.syslog.config.port));
+        if (res.sinks.syslog.config.protocol) setSyslogProto(res.sinks.syslog.config.protocol);
+      }
+      if (res.sinks.webhook?.config) {
+        if (res.sinks.webhook.config.url) setWebhookUrl(String(res.sinks.webhook.config.url));
+        if (res.sinks.webhook.config.secret_path) setWebhookSecretPath(String(res.sinks.webhook.config.secret_path));
+      }
+      setSiemErr(null);
+    } catch {
+      // Non-privileged roles cannot view SIEM sink status; keep hidden
+    }
+  }, []);
+
   useEffect(() => {
     loadCases();
-  }, [loadCases]);
+    loadSiem();
+  }, [loadCases, loadSiem]);
+
+  const handleSaveSink = async (sink: 'syslog' | 'webhook', enabled: boolean) => {
+    setSiemBusy(true);
+    setSiemErr(null);
+    try {
+      const config =
+        sink === 'syslog'
+          ? { protocol: syslogProto, host: syslogHost.trim(), port: Number(syslogPort || 514) }
+          : {
+              url: webhookUrl.trim(),
+              ...(webhookSecretPath.trim() ? { secret_path: webhookSecretPath.trim() } : {}),
+            };
+      const res = await api.updateSiemSink(sink, enabled, enabled || Object.values(config).some(Boolean) ? config : {});
+      setSiemSinks(res.sinks);
+    } catch (e: any) {
+      setSiemErr(e?.message || 'Could not update SIEM sink.');
+    } finally {
+      setSiemBusy(false);
+    }
+  };
 
   const loadDetail = useCallback(async (id: string) => {
     setDetailLoading(true);
@@ -217,6 +271,150 @@ export const IncidentCasesView: React.FC<IncidentCasesViewProps> = ({ selectedIn
 
   return (
     <div className="flex flex-col gap-4">
+      {metrics && (
+        <div
+          id="incident-metrics-strip"
+          className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {[
+            { id: 'ack', label: 'Time to acknowledge', m: metrics.time_to_acknowledge_s },
+            { id: 'contain', label: 'Time to contain', m: metrics.time_to_contain_s },
+            { id: 'resolve', label: 'Time to resolve', m: metrics.time_to_resolve_s },
+            { id: 'freeze', label: 'Trigger-to-frozen', m: metrics.trigger_to_frozen_ms },
+          ].map(({ id, label, m }) => (
+            <div
+              key={id}
+              data-testid={`incident-metric-${id}`}
+              className="rounded-xl border border-line bg-surface-1 px-3 py-2.5"
+            >
+              <div className="text-[11px] font-medium text-fg-3">{label}</div>
+              <div className="mt-0.5 text-[14px] font-semibold text-fg">
+                {m.enough_data ? m.display : 'not enough data'}
+              </div>
+              <div className="text-[11px] text-fg-3">n = {m.count}</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {siemSinks && (
+        <div
+          id="incident-siem-panel"
+          className="rounded-xl border border-line bg-surface-1 p-3"
+        >
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold text-fg">SIEM Export Sinks</div>
+            {siemErr && <div className="text-[12px] text-bad">{siemErr}</div>}
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div data-testid="siem-sink-syslog" className="rounded-lg border border-line bg-surface-2 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-fg">Syslog (RFC 5424)</span>
+                <StatusPill tone={siemSinks.syslog.enabled ? 'ok' : 'neutral'}>
+                  {siemSinks.syslog.enabled ? 'Enabled' : 'Disabled'}
+                </StatusPill>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-2">
+                <span>Backlog: {siemSinks.syslog.backlog}</span>
+                <span>Dropped: {siemSinks.syslog.dropped_count}</span>
+                <span>
+                  Last delivery:{' '}
+                  {siemSinks.syslog.last_success_at
+                    ? new Date(siemSinks.syslog.last_success_at).toLocaleString()
+                    : 'none'}
+                </span>
+              </div>
+              {siemSinks.syslog.last_error && (
+                <div className="mt-1 text-[11px] text-bad">Last error: {siemSinks.syslog.last_error}</div>
+              )}
+              {canManageSiem && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Syslog protocol"
+                    value={syslogProto}
+                    onChange={e => setSyslogProto(e.target.value === 'tcp' ? 'tcp' : 'udp')}
+                    className="h-7 rounded border border-line bg-surface-1 px-1.5 text-[11px] text-fg"
+                  >
+                    <option value="udp">UDP</option>
+                    <option value="tcp">TCP</option>
+                  </select>
+                  <input
+                    aria-label="Syslog host"
+                    placeholder="host"
+                    value={syslogHost}
+                    onChange={e => setSyslogHost(e.target.value)}
+                    className="h-7 min-w-0 flex-1 rounded border border-line bg-surface-1 px-2 text-[11px] text-fg"
+                  />
+                  <input
+                    aria-label="Syslog port"
+                    placeholder="514"
+                    value={syslogPort}
+                    onChange={e => setSyslogPort(e.target.value)}
+                    className="h-7 w-16 rounded border border-line bg-surface-1 px-2 text-[11px] text-fg"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={siemBusy}
+                    onClick={() => handleSaveSink('syslog', !siemSinks.syslog.enabled)}
+                  >
+                    {siemSinks.syslog.enabled ? 'Disable' : 'Enable'}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            <div data-testid="siem-sink-webhook" className="rounded-lg border border-line bg-surface-2 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-fg">Webhook (JSON)</span>
+                <StatusPill tone={siemSinks.webhook.enabled ? 'ok' : 'neutral'}>
+                  {siemSinks.webhook.enabled ? 'Enabled' : 'Disabled'}
+                </StatusPill>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-fg-2">
+                <span>Backlog: {siemSinks.webhook.backlog}</span>
+                <span>Dropped: {siemSinks.webhook.dropped_count}</span>
+                <span>
+                  Last delivery:{' '}
+                  {siemSinks.webhook.last_success_at
+                    ? new Date(siemSinks.webhook.last_success_at).toLocaleString()
+                    : 'none'}
+                </span>
+              </div>
+              {siemSinks.webhook.last_error && (
+                <div className="mt-1 text-[11px] text-bad">Last error: {siemSinks.webhook.last_error}</div>
+              )}
+              {canManageSiem && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <input
+                    aria-label="Webhook URL"
+                    placeholder="https://siem.example/hook"
+                    value={webhookUrl}
+                    onChange={e => setWebhookUrl(e.target.value)}
+                    className="h-7 min-w-0 flex-1 rounded border border-line bg-surface-1 px-2 text-[11px] text-fg"
+                  />
+                  <input
+                    aria-label="Webhook secret path"
+                    placeholder="0600 secret path (optional)"
+                    value={webhookSecretPath}
+                    onChange={e => setWebhookSecretPath(e.target.value)}
+                    className="h-7 min-w-0 flex-1 rounded border border-line bg-surface-1 px-2 text-[11px] text-fg"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={siemBusy}
+                    onClick={() => handleSaveSink('webhook', !siemSinks.webhook.enabled)}
+                  >
+                    {siemSinks.webhook.enabled ? 'Disable' : 'Enable'}
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div
         id="incident-filters"
         className="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-surface-1 p-3"

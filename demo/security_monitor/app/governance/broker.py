@@ -1835,6 +1835,14 @@ class ToolBroker:
                 if r_eval.verdict != EventVerdict.INSIDE and w_eval.verdict != EventVerdict.INSIDE and not as_dir:
                     _refuse(f"Path argument '{k}' = '{norm}' refused before the call: {r_eval.rule_matched}")
 
+        # 3b. Restrict check on sends_out applies regardless of the labels switch.
+        if approved.get("sends_out"):
+            from .incident_response import is_task_restricted
+            is_rest, rest_why = is_task_restricted(self.storage, task_id)
+            if is_rest:
+                details["restricted"] = True
+                _refuse(f"Task tree restricted by {rest_why} (sends_out refused, no OK possible)")
+
         # 4. Data rules.
         if switches.get("labels", True):
             _, task_conf = self.storage.get_task_context_label(task_id)
@@ -1849,11 +1857,6 @@ class ToolBroker:
             if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
                 _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
             if approved.get("sends_out"):
-                from .incident_response import is_task_restricted
-                is_rest, rest_why = is_task_restricted(self.storage, task_id)
-                if is_rest:
-                    details["restricted"] = True
-                    _refuse(f"Task tree restricted by {rest_why} (sends_out refused, no OK possible)")
                 try:
                     self._check_flow_approval(task_id, agent_id, boundary, "mcp_tool", ref)
                 except ApprovalPendingError as exc:
