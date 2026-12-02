@@ -141,6 +141,13 @@ class DelegationManager:
             self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
             raise PermissionError(reason)
 
+        from .incident_response import is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, caller_task_id)
+        if is_rest:
+            restricted_reason = f"Task tree restricted by {rest_why} (new child tasks refused, no OK possible)"
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, restricted_reason)
+            raise PermissionError(restricted_reason)
+
         # 2. Refusal checks in strict order:
         # Check 1: Target in caller's peer_agents boundary
         if switches["peer_ceiling"] and target_agent not in caller_boundary.peer_agents:

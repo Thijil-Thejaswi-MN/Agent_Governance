@@ -48,9 +48,13 @@ from jwt.api_jwk import PyJWK
 
 from .delegation import intersect_patterns
 from .models import (
+    EventSource,
+    EventVerdict,
     ExpansionRequest,
     ExpansionStatus,
+    GovernanceEvent,
     RiskTier,
+    TaskAction,
     TaskLifecycle,
 )
 from .outside_agents import LABEL_ORDER
@@ -823,6 +827,14 @@ def _start_inbound_task(
     agent_id = exposed["agent_id"]
     caller_id = caller["caller_id"]
 
+    from .incident_response import get_subject_enforcement
+    caller_lvl, caller_inc = get_subject_enforcement(storage, f"outside_caller:{caller_id}")
+    if caller_lvl in ("restrict", "freeze", "terminate"):
+        return None, (
+            -32004,
+            f"Outside caller '{caller_id}' is {caller_lvl}d by incident {caller_inc}: new messages and tasks are refused",
+        )
+
     # Context validation & ownership check (do NOT bind a new contextId until task starts!)
     from .conditions import get_condition_switches
 
@@ -877,6 +889,25 @@ def _start_inbound_task(
             use_broker=(eval_cond != "C"),
         )
     except RuntimeError as exc:
+        err_msg = str(exc)
+        if "open" in err_msg.lower() or "limit" in err_msg.lower():
+            storage.record_event(GovernanceEvent(
+                event_id=f"evt_inb_rate_{uuid.uuid4().hex[:12]}",
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=None,
+                agent_id=f"outside_caller:{caller_id}",
+                pid=None,
+                kind="rate_limit",
+                target=f"outside_caller:{caller_id}",
+                details={"subject_kind": "outside_caller", "subject_id": caller_id, "limit": max_open, "error": err_msg},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.MEDIUM,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=f"outside caller limit exceeded: {err_msg}",
+                boundary_version=None,
+            ))
         return None, (-32000, f"Agent is busy: {exc}")
     except Exception as exc:
         return None, (-32000, f"Could not start task: {exc}")

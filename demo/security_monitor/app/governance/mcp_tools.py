@@ -729,6 +729,7 @@ class MCPServerRegistry:
                                            "approved_by": approved_by},
                                   risk=RiskTier.LOW, action=TaskAction.ALLOW)
         rec["approved_tools"] = sorted(approved.values(), key=lambda t: t["name"])
+        rec["rug_pull_restricted"] = any(t.get("status") == "changed" for t in rec["approved_tools"])
         rec["updated_at"] = now
         self.storage.save_mcp_server(rec)
         return _with_label(self.storage.get_mcp_server(server_id) or rec)
@@ -750,6 +751,7 @@ class MCPServerRegistry:
             t["changed_diff"] = diff
             t["live_definition"] = pin_definition(live) if live is not None else None
             t["live_hash"] = definition_hash(live) if live is not None else None
+        rec["rug_pull_restricted"] = True
         rec["updated_at"] = now
         self.storage.save_mcp_server(rec)
         return diff

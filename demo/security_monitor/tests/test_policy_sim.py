@@ -75,6 +75,9 @@ def _task(tmp_path: Path, name: str, variant, resolved: bool):
     mode = EnforcementMode.OBSERVE if name.startswith("observe") else EnforcementMode.ENFORCE
     task, boundary = TaskIntakeService(storage).submit_task(
         "Read input/notes.txt and write output/summary.txt", "notes_bot", str(ws), enforcement_mode=mode)
+    # Boundary-vs-simulator differential test isolates evaluator/broker precedence from INC-1a incident escalation.
+    task.requested_by = "eval_harness"
+    storage.save_task(task)
     boundary.tools = sorted(set(boundary.tools) | {"read_file", "write_file", "run_command", "http_get", "call_agent"})
     boundary.network = ["127.0.0.1:9"]
     boundary.peer_agents = ["agent_bob"]

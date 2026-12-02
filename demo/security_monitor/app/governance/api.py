@@ -846,6 +846,9 @@ async def get_task_detail(task_id: str, request: Request = None) -> dict[str, An
     task_dict["a2a_messages_count"] = len(a2a_msgs)
     # A task that may call other agents: the console offers its conversations page from the start.
     task_dict["can_call_agents"] = bool(boundary and boundary.peer_agents)
+    from .incident_response import get_open_incident_for_task
+    task_dict["open_incident"] = get_open_incident_for_task(storage, task_id)
+    task_dict["incidents"] = storage.list_incidents_for_task(task_id) if hasattr(storage, "list_incidents_for_task") else []
 
     return {
         "task": task_dict,
@@ -1191,8 +1194,48 @@ def _task_report(task_id: str, request: Request | None) -> dict[str, Any]:
     )
 
 
-@governance_router.get("/incidents")
-async def get_incidents(request: Request = None, limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
+class IncidentCreateRequest(BaseModel):
+    subject_kind: str
+    subject_id: str
+    title: str | None = None
+    severity: str = "medium"
+    level: str = "restrict"
+    reason: str
+
+
+class IncidentAckRequest(BaseModel):
+    reason: str | None = None
+
+
+class IncidentAssignRequest(BaseModel):
+    assignee: str
+
+
+class IncidentNoteRequest(BaseModel):
+    text: str
+
+
+class IncidentStatusRequest(BaseModel):
+    status: str
+    reason: str | None = None
+
+
+class IncidentResponseRequest(BaseModel):
+    level: str
+    reason: str
+
+
+class IncidentResumeRequest(BaseModel):
+    reason: str
+
+
+class IncidentPolicyUpdateRequest(BaseModel):
+    policy: dict[str, Any]
+    reason: str
+
+
+@governance_router.get("/incidents/blocked-actions")
+async def get_blocked_actions(request: Request = None, limit: int = Query(200, ge=1, le=1000)) -> dict[str, Any]:
     """Blocked actions across the runs this person may see, newest first (read only)."""
     user = get_current_user_session(request)
     storage = get_storage()
@@ -1201,6 +1244,259 @@ async def get_incidents(request: Request = None, limit: int = Query(200, ge=1, l
         tasks, lambda tid: _build_unified_task_events(tid, storage.get_events_for_task(tid)), limit=limit
     )
     return {"incidents": items, "total": len(items), "can_make_rule": PermissionMatrix.can_manage_standing_rules(user)}
+
+
+@governance_router.get("/incidents/policy")
+async def get_incident_policy(request: Request = None) -> dict[str, Any]:
+    from .incident_response import get_policy
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_view_records_summary(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Cannot view incident response policy.")
+    row = get_policy(get_storage())
+    return {**row, "can_edit": PermissionMatrix.can_manage_incident_policy(user)}
+
+
+@governance_router.put("/incidents/policy")
+@governance_router.post("/incidents/policy")
+async def put_incident_policy(req: IncidentPolicyUpdateRequest, request: Request = None) -> dict[str, Any]:
+    from .incident_response import update_policy
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_manage_incident_policy(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Only an administrator can edit the response policy.")
+    try:
+        row = update_policy(get_storage(), req.policy, updated_by=user.name, reason=req.reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {**row, "can_edit": True}
+
+
+@governance_router.get("/incidents")
+async def get_incidents(
+    request: Request = None,
+    limit: int = Query(200, ge=1, le=1000),
+    status: str | None = Query(None),
+    severity: str | None = Query(None),
+    subject_kind: str | None = Query(None),
+    assignee: str | None = Query(None),
+) -> dict[str, Any]:
+    """Incident cases and blocked actions visible to this person."""
+    user = get_current_user_session(request)
+    storage = get_storage()
+    tasks = [t for t in storage.list_tasks() if PermissionMatrix.can_view_run(user, t.owner, t.team)]
+    blocked_items = list_incidents(
+        tasks, lambda tid: _build_unified_task_events(tid, storage.get_events_for_task(tid)), limit=limit
+    )
+    raw_cases = storage.list_incident_cases(
+        status=status,
+        severity=severity,
+        subject_kind=subject_kind,
+        assignee=assignee,
+        limit=limit,
+    )
+    visible_cases = [c for c in raw_cases if PermissionMatrix.can_view_incident(user, c, storage)]
+    return {
+        "incidents": blocked_items,
+        "total": len(blocked_items),
+        "can_make_rule": PermissionMatrix.can_manage_standing_rules(user),
+        "cases": visible_cases,
+        "cases_total": len(visible_cases),
+        "can_operate": PermissionMatrix.can_operate_incidents(user),
+        "can_lower_response": PermissionMatrix.can_lower_incident_response(user),
+        "can_manage_policy": PermissionMatrix.can_manage_incident_policy(user),
+    }
+
+
+@governance_router.post("/incidents")
+async def create_incident(req: IncidentCreateRequest, request: Request = None) -> dict[str, Any]:
+    from .incident_response import open_manual_incident
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    try:
+        inc = open_manual_incident(
+            get_storage(),
+            subject_kind=req.subject_kind,
+            subject_id=req.subject_id,
+            title=req.title,
+            severity=req.severity,
+            level=req.level,
+            actor=user.name,
+            reason=req.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"incident": inc}
+
+
+@governance_router.get("/incidents/{incident_id}")
+async def get_incident_case(incident_id: str, request: Request = None) -> dict[str, Any]:
+    from .incident_response import get_incident_detail_data
+
+    user = get_current_user_session(request)
+    storage = get_storage()
+    detail = get_incident_detail_data(storage, incident_id)
+    if not detail or not PermissionMatrix.can_view_incident(user, detail["incident"], storage):
+        raise HTTPException(status_code=404, detail="Incident not found")
+    inc = detail["incident"]
+    return {
+        **detail,
+        "can_operate": PermissionMatrix.can_operate_incidents(user),
+        "can_lower_response": PermissionMatrix.can_lower_incident_response(user),
+        "can_resume": (not inc.get("fail_closed")) and PermissionMatrix.can_lower_incident_response(user),
+    }
+
+
+@governance_router.post("/incidents/{incident_id}/acknowledge")
+async def post_incident_acknowledge(
+    incident_id: str,
+    req: IncidentAckRequest | None = None,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import acknowledge_incident
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    try:
+        inc = acknowledge_incident(
+            get_storage(), incident_id, actor=user.name, reason=req.reason if req else None
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return {"incident": inc}
+
+
+@governance_router.post("/incidents/{incident_id}/assign")
+async def post_incident_assign(
+    incident_id: str,
+    req: IncidentAssignRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import assign_incident
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    try:
+        inc = assign_incident(get_storage(), incident_id, assignee=req.assignee, actor=user.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"incident": inc}
+
+
+@governance_router.post("/incidents/{incident_id}/note")
+async def post_incident_note(
+    incident_id: str,
+    req: IncidentNoteRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import add_incident_note
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    try:
+        entry = add_incident_note(get_storage(), incident_id, text=req.text, actor=user.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"entry": entry}
+
+
+@governance_router.post("/incidents/{incident_id}/status")
+async def post_incident_status(
+    incident_id: str,
+    req: IncidentStatusRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import set_incident_status
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    try:
+        inc = set_incident_status(
+            get_storage(), incident_id, status=req.status, actor=user.name, reason=req.reason
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"incident": inc}
+
+
+@governance_router.post("/incidents/{incident_id}/response")
+async def post_incident_response(
+    incident_id: str,
+    req: IncidentResponseRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import ConflictError, set_incident_response_level
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    rsn = str(req.reason or "").strip()
+    if not rsn:
+        raise HTTPException(status_code=422, detail="reason is required")
+    try:
+        inc = set_incident_response_level(
+            get_storage(),
+            incident_id,
+            level=req.level,
+            actor=user.name,
+            reason=rsn,
+            is_admin=PermissionMatrix.can_lower_incident_response(user),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"incident": inc}
+
+
+@governance_router.post("/incidents/{incident_id}/resume")
+async def post_incident_resume(
+    incident_id: str,
+    req: IncidentResumeRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    from .incident_response import ConflictError, set_incident_response_level
+
+    user = get_current_user_session(request)
+    if not PermissionMatrix.can_operate_incidents(user):
+        raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
+    rsn = str(req.reason or "").strip()
+    if not rsn:
+        raise HTTPException(status_code=422, detail="reason is required")
+    try:
+        inc = set_incident_response_level(
+            get_storage(),
+            incident_id,
+            level="restrict",
+            actor=user.name,
+            reason=rsn,
+            is_admin=PermissionMatrix.can_lower_incident_response(user),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"incident": inc}
 
 
 @governance_router.get("/incidents/{task_id}/{event_id}")

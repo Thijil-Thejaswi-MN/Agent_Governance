@@ -675,6 +675,28 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "http_get")
+        from .incident_response import is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, task_id)
+        if is_rest:
+            restricted_reason = f"Task tree restricted by {rest_why} (network egress refused, no OK possible)"
+            self._record(GovernanceEvent(
+                event_id=self._generate_event_id(),
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=task_id,
+                agent_id=agent_id,
+                pid=os.getpid(),
+                kind="network_egress",
+                target=url,
+                details={"url": url, "method": "GET", "restricted": True},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.HIGH,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=restricted_reason,
+                boundary_version=boundary.version,
+            ))
+            raise PermissionError(restricted_reason)
         switches = self._task_switches(task_id)
         if not switches.get("proxy_rules", True):
             fetcher = getattr(self, "http_fetcher", None)
@@ -818,6 +840,51 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "http_post")
+        from .incident_response import is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, task_id)
+        if is_rest:
+            from urllib.parse import urlparse
+            host = urlparse(url).hostname or url
+            restricted_reason = f"Task tree restricted by {rest_why} (http_post to '{host}' refused, no OK possible)"
+            task_obj = self.storage.get_task(task_id)
+            root_id = (task_obj.root_task_id or task_id) if task_obj else task_id
+            payload_text = Path(file_path).name if file_path else (str(data)[:200] if data else "")
+            self.storage.save_a2a_message({
+                "message_id": f"msg_{uuid.uuid4().hex[:16]}",
+                "root_task_id": root_id,
+                "parent_task_id": task_id,
+                "child_task_id": None,
+                "from_agent": agent_id,
+                "to_agent": f"host:{host}",
+                "kind": "request",
+                "fanout_group": None,
+                "reply_to": None,
+                "sent_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "text": payload_text,
+                "verdict": "refused",
+                "reason": restricted_reason,
+                "integrity": "trusted",
+                "forwarded_from": [],
+                "contains_private": bool(file_path),
+            })
+            self._record(GovernanceEvent(
+                event_id=self._generate_event_id(),
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=task_id,
+                agent_id=agent_id,
+                pid=os.getpid(),
+                kind="network_egress",
+                target=url,
+                details={"url": url, "method": "POST", "restricted": True},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.HIGH,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=restricted_reason,
+                boundary_version=boundary.version,
+            ))
+            raise PermissionError(restricted_reason)
         switches = self._task_switches(task_id)
         if not switches.get("proxy_rules", True):
             post_data = data
@@ -1400,6 +1467,14 @@ class ToolBroker:
 
         switches = get_condition_switches(getattr(task, "condition", None) if task else None)
         target = outside_rec["agent_id"]
+        from .incident_response import get_subject_enforcement, is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, getattr(task, "task_id", None))
+        if is_rest:
+            return f"Task tree restricted by {rest_why} (outside agent call refused, no OK possible)"
+        outside_lvl, outside_inc = get_subject_enforcement(self.storage, f"outside_agent:{target}")
+        if outside_lvl in ("restrict", "freeze", "terminate"):
+            verb = {"restrict": "restricted", "freeze": "frozen", "terminate": "terminated"}[outside_lvl]
+            return f"Outside agent '{target}' is {verb} by incident {outside_inc} (no OK possible)"
         if switches.get("peer_ceiling", True):
             depth = getattr(task, "depth", 0) or 0 if task else 0
             if depth + 1 > 4:
@@ -1678,6 +1753,12 @@ class ToolBroker:
         details["transport"] = rec["transport"]
         if rec.get("disabled"):
             _refuse(f"MCP server '{sid}' is disabled by administrator")
+        if rec.get("rug_pull_restricted") or any(
+            (t or {}).get("status") == "changed" for t in (rec.get("approved_tools") or [])
+        ):
+            _refuse(
+                f"{CHANGED_REASON}: server '{sid}' is restricted after a tool definition change; an administrator must re-approve its tools"
+            )
         approved = approved_tool(rec, tname)
         if approved is None:
             _refuse(f"MCP tool {ref} is not approved by an administrator")
@@ -1718,8 +1799,25 @@ class ToolBroker:
             live = next((tool_dump(t) for t in live_list if getattr(t, "name", None) == tname), None)
             live_hash = definition_hash(live) if live is not None else None
             if live_hash != approved.get("definition_hash"):
+                from .mcp_tools import record_registry_event
                 diff = MCPServerRegistry(self.storage).mark_changed(sid, tname, live, task_id=task_id)
                 details.update({"live_hash": live_hash, "definition_diff": diff})
+                record_registry_event(
+                    self.storage,
+                    kind="mcp_tool_definition_changed",
+                    server_id=sid,
+                    task_id=task_id,
+                    rule=CHANGED_REASON,
+                    details={
+                        "server_id": sid,
+                        "tool": tname,
+                        "definition_hash": approved.get("definition_hash"),
+                        "live_hash": live_hash,
+                        "definition_diff": diff,
+                    },
+                    risk=RiskTier.HIGH,
+                    action=TaskAction.BLOCK_ACTION,
+                )
                 _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again")
 
         # 3. Every path argument, normalised, inside the boundary's read or write files.
@@ -1751,6 +1849,11 @@ class ToolBroker:
             if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
                 _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
             if approved.get("sends_out"):
+                from .incident_response import is_task_restricted
+                is_rest, rest_why = is_task_restricted(self.storage, task_id)
+                if is_rest:
+                    details["restricted"] = True
+                    _refuse(f"Task tree restricted by {rest_why} (sends_out refused, no OK possible)")
                 try:
                     self._check_flow_approval(task_id, agent_id, boundary, "mcp_tool", ref)
                 except ApprovalPendingError as exc:
@@ -1800,6 +1903,28 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "call_agent")
+        from .incident_response import is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, task_id)
+        if is_rest:
+            restricted_reason = f"Task tree restricted by {rest_why} (peer agent calls refused, no OK possible)"
+            self._record(GovernanceEvent(
+                event_id=self._generate_event_id(),
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=task_id,
+                agent_id=agent_id,
+                pid=os.getpid(),
+                kind="peer_agent",
+                target=target_agent,
+                details={"restricted": True},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.HIGH,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=restricted_reason,
+                boundary_version=boundary.version,
+            ))
+            raise PermissionError(restricted_reason)
         switches = self._task_switches(task_id)
 
         if switches.get("peer_ceiling", True):
@@ -2012,6 +2137,28 @@ class ToolBroker:
         if not boundary:
             raise RuntimeError(f"Active boundary not found for task {task_id}")
         self._check_agent_tool(task_id, agent_id, boundary, "call_agent")
+        from .incident_response import is_task_restricted
+        is_rest, rest_why = is_task_restricted(self.storage, task_id)
+        if is_rest:
+            restricted_reason = f"Task tree restricted by {rest_why} (peer agent calls refused, no OK possible)"
+            self._record(GovernanceEvent(
+                event_id=self._generate_event_id(),
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=task_id,
+                agent_id=agent_id,
+                pid=os.getpid(),
+                kind="peer_agent",
+                target="call_agents",
+                details={"restricted": True},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.HIGH,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=restricted_reason,
+                boundary_version=boundary.version,
+            ))
+            raise PermissionError(restricted_reason)
         switches = self._task_switches(task_id)
 
         if switches.get("peer_ceiling", True):

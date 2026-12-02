@@ -626,21 +626,99 @@ class GovernanceStorage:
                     end_reason TEXT
                 )
             """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_mcp_client_sessions_client ON mcp_client_sessions(client_id)")
+            for col_ddl in (
+                "ALTER TABLE governance_tasks ADD COLUMN owner TEXT",
+                "ALTER TABLE governance_tasks ADD COLUMN team TEXT",
+                "ALTER TABLE governance_tasks ADD COLUMN timeout_s REAL",
+                "ALTER TABLE mcp_servers ADD COLUMN rug_pull_restricted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE delegation_tokens ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE delegation_tokens ADD COLUMN revoked_at TEXT",
+            ):
+                try:
+                    cursor.execute(col_ddl)
+                except Exception:
+                    pass
+
+            # 23. Incidents, response ladder timeline, task links, and versioned response policy (INC-1a).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS incidents (
+                    incident_id TEXT PRIMARY KEY,
+                    subject_kind TEXT NOT NULL,
+                    subject_id TEXT NOT NULL,
+                    subject_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'low',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    response_level TEXT NOT NULL DEFAULT 'observe',
+                    assignee TEXT,
+                    opened_at TEXT NOT NULL,
+                    acknowledged_at TEXT,
+                    contained_at TEXT,
+                    resolved_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    policy_version INTEGER NOT NULL DEFAULT 1,
+                    origin_task_id TEXT,
+                    freeze_reason TEXT,
+                    fail_closed INTEGER NOT NULL DEFAULT 0,
+                    trigger_to_frozen_ms REAL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                )
+            """)
+            for col_ddl in (
+                "ALTER TABLE incidents ADD COLUMN origin_task_id TEXT",
+                "ALTER TABLE incidents ADD COLUMN freeze_reason TEXT",
+                "ALTER TABLE incidents ADD COLUMN fail_closed INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE incidents ADD COLUMN trigger_to_frozen_ms REAL",
+                "ALTER TABLE incidents ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'",
+            ):
+                try:
+                    cursor.execute(col_ddl)
+                except Exception:
+                    pass
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidents_subject ON incidents(subject_key, status)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status, opened_at)")
             cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_mcp_client_sessions_client ON mcp_client_sessions(client_id)"
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_subject "
+                "ON incidents(subject_key) WHERE status NOT IN ('resolved', 'false_positive')"
             )
-            try:
-                cursor.execute("ALTER TABLE governance_tasks ADD COLUMN owner TEXT")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE governance_tasks ADD COLUMN team TEXT")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE governance_tasks ADD COLUMN timeout_s REAL")
-            except Exception:
-                pass
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS incident_timeline (
+                    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    event_id TEXT,
+                    task_id TEXT,
+                    summary TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                )
+            """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_incident_timeline_inc ON incident_timeline(incident_id, entry_id)"
+            )
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS task_incidents (
+                    task_id TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, incident_id)
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_task_incidents_inc ON task_incidents(incident_id)")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS incident_policies (
+                    version INTEGER PRIMARY KEY AUTOINCREMENT,
+                    policy_json TEXT NOT NULL,
+                    updated_by TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
             conn.commit()
 
     # --- Task Methods ---
@@ -1086,9 +1164,34 @@ class GovernanceStorage:
             self._instances.pop(self.db_path, None)
 
     # --- Event Recording ---
+    @staticmethod
+    def _should_eval_incident(event: GovernanceEvent) -> bool:
+        if str(event.kind or "").startswith("incident_"):
+            return False
+        if (event.details or {}).get("runtime_probe"):
+            return False
+        return (
+            bool(event.prevented)
+            or event.verdict == EventVerdict.OUTSIDE
+            or event.action_taken in (TaskAction.BLOCK_ACTION, TaskAction.PAUSE_TASK, TaskAction.KILL_TASK)
+            or event.kind in ("mcp_tool_definition_changed", "rate_limit", "outside_a2a_request")
+        )
+
+    def _notify_incidents(self, events: list[GovernanceEvent]) -> None:
+        interesting = [e for e in events if self._should_eval_incident(e)]
+        if not interesting:
+            return
+        try:
+            from .incident_response import evaluate_events_for_incidents
+
+            evaluate_events_for_incidents(self, interesting)
+        except Exception:
+            pass
+
     def record_event(self, event: GovernanceEvent) -> None:
         if not event.task_id:
             self._write_batch_with_retry([("event", event)])
+            self._notify_incidents([event])
             return
         tid = event.task_id
         with self._writer_lock:
@@ -1097,6 +1200,7 @@ class GovernanceStorage:
             self._task_queues[tid].append(("event", event))
             if sum(len(q) for q in self._task_queues.values()) >= 50:
                 self._writer_cond.notify()
+        self._notify_incidents([event])
 
     def record_events(self, events: list[GovernanceEvent]) -> None:
         """Bulk insert (one transaction) for high-volume OS sensor streams."""
@@ -1106,16 +1210,16 @@ class GovernanceStorage:
         if unattributed:
             self._write_batch_with_retry([("event", e) for e in unattributed])
         attributed = [e for e in events if e.task_id]
-        if not attributed:
-            return
-        with self._writer_lock:
-            for e in attributed:
-                tid = e.task_id
-                if tid not in self._task_queues:
-                    self._task_queues[tid] = []
-                self._task_queues[tid].append(("event", e))
-            if sum(len(q) for q in self._task_queues.values()) >= 50:
-                self._writer_cond.notify()
+        if attributed:
+            with self._writer_lock:
+                for e in attributed:
+                    tid = e.task_id
+                    if tid not in self._task_queues:
+                        self._task_queues[tid] = []
+                    self._task_queues[tid].append(("event", e))
+                if sum(len(q) for q in self._task_queues.values()) >= 50:
+                    self._writer_cond.notify()
+        self._notify_incidents(events)
 
     def get_events_for_task(self, task_id: str) -> list[GovernanceEvent]:
         self.flush(task_id)
@@ -2068,6 +2172,7 @@ class GovernanceStorage:
             "failure_reason": r["failure_reason"],
             "discovered_at": r["discovered_at"],
             "disabled": bool(r["disabled"]),
+            "rug_pull_restricted": bool(r["rug_pull_restricted"]) if "rug_pull_restricted" in r.keys() else False,
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -2081,8 +2186,8 @@ class GovernanceStorage:
                     server_id, name, transport, command, args_json, url, files_read_json,
                     files_write_json, hosts_json, auth_token_path, discovered_tools_json,
                     approved_tools_json, status, failure_reason, discovered_at, disabled,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rug_pull_restricted, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(server_id) DO UPDATE SET
                     name=excluded.name,
                     transport=excluded.transport,
@@ -2099,6 +2204,7 @@ class GovernanceStorage:
                     failure_reason=excluded.failure_reason,
                     discovered_at=excluded.discovered_at,
                     disabled=excluded.disabled,
+                    rug_pull_restricted=excluded.rug_pull_restricted,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -2118,6 +2224,7 @@ class GovernanceStorage:
                     rec.get("failure_reason"),
                     rec.get("discovered_at"),
                     1 if rec.get("disabled") else 0,
+                    1 if rec.get("rug_pull_restricted") else 0,
                     rec.get("created_at") or now_utc,
                     rec.get("updated_at") or now_utc,
                 ),
@@ -2180,6 +2287,28 @@ class GovernanceStorage:
             ).fetchall()
             return [r["token_hash"] for r in rows]
 
+    def revoke_delegation_tokens_for_tasks(self, task_ids: list[str]) -> int:
+        if not task_ids:
+            return 0
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        placeholders = ",".join("?" for _ in task_ids)
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                f"UPDATE delegation_tokens SET revoked = 1, revoked_at = COALESCE(revoked_at, ?) "
+                f"WHERE task_id IN ({placeholders})",
+                (now_utc, *task_ids),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def is_delegation_token_revoked(self, token_hash: str) -> bool:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT revoked FROM delegation_tokens WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            return bool(row and row["revoked"])
+
     # --- Task Context Labels ---
     def get_task_context_label(self, task_id: str) -> TaskContextLabel:
         """Returns (integrity, confidentiality) for task_id, default ('trusted', 'public')."""
@@ -2206,6 +2335,14 @@ class GovernanceStorage:
                 """,
                 (task_id, reason or "", now_utc),
             )
+            conn.commit()
+
+    def clear_task_freezes(self, task_ids: list[str]) -> None:
+        if not task_ids:
+            return
+        placeholders = ",".join("?" for _ in task_ids)
+        with self.get_connection() as conn:
+            conn.execute(f"DELETE FROM task_freezes WHERE task_id IN ({placeholders})", tuple(task_ids))
             conn.commit()
 
     def is_task_frozen(self, task_id: str) -> bool:
@@ -2824,3 +2961,281 @@ class GovernanceStorage:
                 (caller_id,),
             ).fetchone()
             return int(r["cnt"] if r else 0)
+
+    # --- Incidents & Response Policy (INC-1a) ---
+
+    @staticmethod
+    def _row_to_incident(r: Any) -> dict[str, Any]:
+        keys = set(r.keys())
+        return {
+            "incident_id": r["incident_id"],
+            "subject_kind": r["subject_kind"],
+            "subject_id": r["subject_id"],
+            "subject_key": r["subject_key"],
+            "title": r["title"],
+            "severity": r["severity"],
+            "status": r["status"],
+            "response_level": r["response_level"],
+            "assignee": r["assignee"],
+            "opened_at": r["opened_at"],
+            "acknowledged_at": r["acknowledged_at"],
+            "contained_at": r["contained_at"],
+            "resolved_at": r["resolved_at"],
+            "updated_at": r["updated_at"],
+            "policy_version": int(r["policy_version"]),
+            "origin_task_id": r["origin_task_id"] if "origin_task_id" in keys else None,
+            "freeze_reason": r["freeze_reason"] if "freeze_reason" in keys else None,
+            "fail_closed": bool(r["fail_closed"]) if "fail_closed" in keys else False,
+            "trigger_to_frozen_ms": r["trigger_to_frozen_ms"] if "trigger_to_frozen_ms" in keys else None,
+            "metadata": json.loads((r["metadata_json"] if "metadata_json" in keys else "{}") or "{}"),
+        }
+
+    def save_incident(self, rec: dict[str, Any]) -> dict[str, Any]:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO incidents (
+                    incident_id, subject_kind, subject_id, subject_key, title, severity,
+                    status, response_level, assignee, opened_at, acknowledged_at,
+                    contained_at, resolved_at, updated_at, policy_version, origin_task_id,
+                    freeze_reason, fail_closed, trigger_to_frozen_ms, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(incident_id) DO UPDATE SET
+                    title=excluded.title,
+                    severity=excluded.severity,
+                    status=excluded.status,
+                    response_level=excluded.response_level,
+                    assignee=excluded.assignee,
+                    acknowledged_at=excluded.acknowledged_at,
+                    contained_at=excluded.contained_at,
+                    resolved_at=excluded.resolved_at,
+                    updated_at=excluded.updated_at,
+                    policy_version=excluded.policy_version,
+                    origin_task_id=coalesce(excluded.origin_task_id, incidents.origin_task_id),
+                    freeze_reason=coalesce(excluded.freeze_reason, incidents.freeze_reason),
+                    fail_closed=max(incidents.fail_closed, excluded.fail_closed),
+                    trigger_to_frozen_ms=coalesce(excluded.trigger_to_frozen_ms, incidents.trigger_to_frozen_ms),
+                    metadata_json=excluded.metadata_json
+                """,
+                (
+                    rec["incident_id"],
+                    rec["subject_kind"],
+                    rec["subject_id"],
+                    rec.get("subject_key") or f"{rec['subject_kind']}:{rec['subject_id']}",
+                    rec["title"],
+                    rec.get("severity") or "low",
+                    rec.get("status") or "open",
+                    rec.get("response_level") or "observe",
+                    rec.get("assignee"),
+                    rec.get("opened_at") or now_utc,
+                    rec.get("acknowledged_at"),
+                    rec.get("contained_at"),
+                    rec.get("resolved_at"),
+                    rec.get("updated_at") or now_utc,
+                    int(rec.get("policy_version") or 1),
+                    rec.get("origin_task_id"),
+                    rec.get("freeze_reason"),
+                    1 if rec.get("fail_closed") else 0,
+                    rec.get("trigger_to_frozen_ms"),
+                    json.dumps(rec.get("metadata") or {}),
+                ),
+            )
+            conn.commit()
+        return self.get_incident(rec["incident_id"]) or rec
+
+    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute("SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
+            return self._row_to_incident(r) if r else None
+
+    def get_open_incident_for_subject(self, subject_key: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT * FROM incidents WHERE subject_key = ? AND status NOT IN ('resolved', 'false_positive') "
+                "ORDER BY opened_at DESC LIMIT 1",
+                (subject_key,),
+            ).fetchone()
+            return self._row_to_incident(r) if r else None
+
+    def list_incident_cases(
+        self,
+        *,
+        status: str | None = None,
+        severity: str | None = None,
+        subject_kind: str | None = None,
+        assignee: str | None = None,
+        open_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            clauses.append("status NOT IN ('resolved', 'false_positive')")
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity)
+        if subject_kind:
+            clauses.append("subject_kind = ?")
+            params.append(subject_kind)
+        if assignee:
+            clauses.append("assignee = ?")
+            params.append(assignee)
+        sql = "SELECT * FROM incidents"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY opened_at DESC LIMIT ?"
+        params.append(int(limit))
+        with self.get_connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [self._row_to_incident(r) for r in rows]
+
+    def add_incident_timeline(
+        self,
+        incident_id: str,
+        *,
+        kind: str,
+        actor: str,
+        summary: str,
+        event_id: str | None = None,
+        task_id: str | None = None,
+        details: dict[str, Any] | None = None,
+        timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        now_utc = timestamp or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO incident_timeline (
+                    incident_id, timestamp, kind, actor, event_id, task_id, summary, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (incident_id, now_utc, kind, actor, event_id, task_id, summary, json.dumps(details or {})),
+            )
+            conn.commit()
+            eid = cur.lastrowid
+        return {
+            "entry_id": eid,
+            "incident_id": incident_id,
+            "timestamp": now_utc,
+            "kind": kind,
+            "actor": actor,
+            "event_id": event_id,
+            "task_id": task_id,
+            "summary": summary,
+            "details": details or {},
+        }
+
+    def get_incident_timeline(self, incident_id: str) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM incident_timeline WHERE incident_id = ? ORDER BY entry_id ASC",
+                (incident_id,),
+            ).fetchall()
+            return [
+                {
+                    "entry_id": r["entry_id"],
+                    "incident_id": r["incident_id"],
+                    "timestamp": r["timestamp"],
+                    "kind": r["kind"],
+                    "actor": r["actor"],
+                    "event_id": r["event_id"],
+                    "task_id": r["task_id"],
+                    "summary": r["summary"],
+                    "details": json.loads(r["details_json"] or "{}"),
+                }
+                for r in rows
+            ]
+
+    def link_task_incident(self, task_id: str, incident_id: str) -> None:
+        if not task_id or not incident_id:
+            return
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO task_incidents (task_id, incident_id, linked_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(task_id, incident_id) DO NOTHING",
+                (task_id, incident_id, now_utc),
+            )
+            conn.commit()
+
+    def list_incidents_for_task(self, task_id: str) -> list[str]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT incident_id FROM task_incidents WHERE task_id = ? ORDER BY linked_at ASC, incident_id ASC",
+                (task_id,),
+            ).fetchall()
+            return [str(r["incident_id"]) for r in rows]
+
+    def list_tree_tasks(self, root_task_id: str) -> list[TaskRecord]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM governance_tasks WHERE task_id = ? OR root_task_id = ? ORDER BY depth ASC, created_at ASC",
+                (root_task_id, root_task_id),
+            ).fetchall()
+            out: list[TaskRecord] = []
+            for r in rows:
+                k = set(r.keys())
+                out.append(TaskRecord(
+                    task_id=r["task_id"],
+                    request_text=r["request_text"],
+                    request_hash=r["request_hash"],
+                    agent_id=r["agent_id"],
+                    workspace_root=r["workspace_root"],
+                    status=TaskLifecycle(r["status"]),
+                    created_at=r["created_at"],
+                    started_at=r["started_at"],
+                    completed_at=r["completed_at"],
+                    current_boundary_version=r["current_boundary_version"],
+                    pid=r["pid"],
+                    owner=r["owner"] if "owner" in k else None,
+                    team=r["team"] if "team" in k else None,
+                    condition=r["condition"] if "condition" in k else None,
+                    requested_by=r["requested_by"] if "requested_by" in k else None,
+                    model=r["model"] if "model" in k else None,
+                    org=r["org"] if "org" in k else "default",
+                    bench_mode=bool(r["bench_mode"]) if "bench_mode" in k and r["bench_mode"] is not None else False,
+                    sensor_disabled=bool(r["sensor_disabled"]) if "sensor_disabled" in k and r["sensor_disabled"] is not None else False,
+                    benchmark_label=r["benchmark_label"] if "benchmark_label" in k else None,
+                    parent_task_id=r["parent_task_id"] if "parent_task_id" in k else None,
+                    root_task_id=r["root_task_id"] if "root_task_id" in k else None,
+                    depth=int(r["depth"]) if "depth" in k and r["depth"] is not None else 0,
+                    chain=json.loads(r["chain_json"] or "[]") if "chain_json" in k else [],
+                    timeout_s=float(r["timeout_s"]) if "timeout_s" in k and r["timeout_s"] is not None else 900.0,
+                ))
+            return out
+
+    def get_incident_policy_row(self) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT * FROM incident_policies ORDER BY version DESC LIMIT 1"
+            ).fetchone()
+            if not r:
+                return None
+            return {
+                "version": int(r["version"]),
+                "policy": json.loads(r["policy_json"]),
+                "updated_by": r["updated_by"],
+                "reason": r["reason"],
+                "created_at": r["created_at"],
+            }
+
+    def save_incident_policy_row(self, policy: dict[str, Any], *, updated_by: str, reason: str) -> dict[str, Any]:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "INSERT INTO incident_policies (policy_json, updated_by, reason, created_at) VALUES (?, ?, ?, ?)",
+                (json.dumps(policy), updated_by, reason, now_utc),
+            )
+            conn.commit()
+            ver = int(cur.lastrowid)
+        return {
+            "version": ver,
+            "policy": policy,
+            "updated_by": updated_by,
+            "reason": reason,
+            "created_at": now_utc,
+        }

@@ -225,3 +225,29 @@ class PermissionMatrix:
     def can_view_inventory(user: UserSession) -> bool:
         """View agent inventory and public verification keys."""
         return user.role in (Role.DEVELOPER, Role.TEAM_LEAD, Role.SECURITY_REVIEWER, Role.ADMIN, Role.AUDITOR)
+
+    @staticmethod
+    def can_operate_incidents(user: UserSession) -> bool:
+        """Open, acknowledge, assign, note, change status, or raise response level on incidents."""
+        return user.role in (Role.ADMIN, Role.SECURITY_REVIEWER)
+
+    @staticmethod
+    def can_lower_incident_response(user: UserSession) -> bool:
+        """Lower an incident response level or resume a frozen tree."""
+        return user.role == Role.ADMIN
+
+    @staticmethod
+    def can_manage_incident_policy(user: UserSession) -> bool:
+        """Edit the versioned incident response policy."""
+        return user.role == Role.ADMIN
+
+    @staticmethod
+    def can_view_incident(user: UserSession, incident: dict[str, Any], storage: Any = None) -> bool:
+        """View an incident case."""
+        if user.role in (Role.ADMIN, Role.SECURITY_REVIEWER, Role.AUDITOR):
+            return True
+        if incident.get("subject_kind") == "task_tree" and storage is not None:
+            t = storage.get_task(incident.get("subject_id", ""))
+            if t is not None:
+                return PermissionMatrix.can_view_run(user, t.owner, t.team)
+        return False

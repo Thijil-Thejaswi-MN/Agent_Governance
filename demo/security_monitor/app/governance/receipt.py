@@ -288,6 +288,11 @@ def build_receipt(
 
     extra_dict = dict(extra or {})
     extra_dict["a2a_messages"] = a2a_hashes
+    if hasattr(storage, "list_incidents_for_task"):
+        inc_ids = list(storage.list_incidents_for_task(task.task_id))
+    else:
+        inc_ids = []
+    receipt["incidents"] = inc_ids
     if getattr(task, "parent_task_id", None):
         receipt["parent_task_id"] = task.parent_task_id
         receipt["root_task_id"] = getattr(task, "root_task_id", None)

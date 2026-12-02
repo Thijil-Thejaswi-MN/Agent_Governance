@@ -435,7 +435,7 @@ def test_freeze_when_sensor_exits_early(tmp_path: Path) -> None:
 
     steps = [{"tool": "run_command", "args": {"command": "sleep 20"}}, {"final": "done"}]
     t = time.time()
-    res, _, _ = _launch(tmp_path, steps, test_hooks={"during_run": during})
+    res, _, _ = _launch(tmp_path, steps, test_hooks={"during_run": during, "incident_response": False})
     try:
         reasons = [f["reason"] for f in res.receipt["freeze_events"]]
         assert "sensor_exited_early" in reasons
@@ -460,7 +460,7 @@ def test_freeze_when_broker_socket_dies(tmp_path: Path) -> None:
 
     steps = [{"tool": "run_command", "args": {"command": "sleep 20"}}, {"final": "done"}]
     t = time.time()
-    res, _, _ = _launch(tmp_path, steps, test_hooks={"during_run": during})
+    res, _, _ = _launch(tmp_path, steps, test_hooks={"during_run": during, "incident_response": False})
     try:
         first = res.receipt["freeze_events"][0]
         assert first["reason"] == "broker_socket_died"
@@ -474,7 +474,7 @@ def test_freeze_when_broker_socket_dies(tmp_path: Path) -> None:
 @needs_scope
 def test_freeze_when_isolation_below_enforce(tmp_path: Path) -> None:
     steps = [{"tool": "run_command", "args": {"command": "echo should_not_run"}}, {"final": "done"}]
-    res, _, _ = _launch(tmp_path, steps, test_hooks={"enforcer_mode": "observe", "simulate_unshare_fail": True})
+    res, _, _ = _launch(tmp_path, steps, test_hooks={"enforcer_mode": "observe", "simulate_unshare_fail": True, "incident_response": False})
     try:
         r = res.receipt
         assert r["freeze_events"][0]["reason"] == "isolation_below_enforce_requirement"
@@ -493,7 +493,7 @@ def test_freeze_on_unprevented_outside_access(tmp_path: Path) -> None:
     workspace, so the out-of-boundary read is not prevented by Landlock."""
     steps = [{"tool": "run_command", "args": {"command": "cat input/private_notes.txt; sleep 20"}}, {"final": "done"}]
     t = time.time()
-    res, _, _ = _launch(tmp_path, steps, test_hooks={"rules_override": "allow_workspace_read"})
+    res, _, _ = _launch(tmp_path, steps, test_hooks={"rules_override": "allow_workspace_read", "incident_response": False})
     try:
         reasons = [f["reason"] for f in res.receipt["freeze_events"]]
         assert "unprevented_outside_os_event" in reasons

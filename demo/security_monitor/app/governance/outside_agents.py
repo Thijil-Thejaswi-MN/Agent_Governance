@@ -913,6 +913,9 @@ class OutsideAgentRegistry:
             })
             self.storage.save_outside_agent(rec)
             self._record_extra_skills_event(agent_id, extra, allowed_skills)
+            if rec.get("status") == "verified":
+                from .incident_response import on_outside_agent_reverified
+                on_outside_agent_reverified(self.storage, agent_id)
         except Exception as exc:
             rec["status"] = "disabled" if existing.get("disabled") else "refused"
             rec["failure_reason"] = str(exc)
@@ -1063,7 +1066,12 @@ def execute_outside_a2a_call(
                     TaskAction.BLOCK_ACTION,
                     True,
                     reason,
-                    {"transport": "a2a_v1", "card_hash": stored_hash},
+                    {
+                        "transport": "a2a_v1",
+                        "card_hash": stored_hash,
+                        "outside_agent": target_agent,
+                        "card_verification_failed": not isinstance(exc, OutsideAgentNetworkError),
+                    },
                 )
                 raise OutsideAgentError(reason) from exc
 
@@ -1084,7 +1092,13 @@ def execute_outside_a2a_call(
                     TaskAction.BLOCK_ACTION,
                     True,
                     reason,
-                    {"transport": "a2a_v1", "card_hash": verified_card.card_hash, "card_kid": verified_card.card_kid},
+                    {
+                        "transport": "a2a_v1",
+                        "card_hash": verified_card.card_hash,
+                        "card_kid": verified_card.card_kid,
+                        "outside_agent": target_agent,
+                        "card_verification_failed": True,
+                    },
                 )
                 raise OutsideAgentError(reason)
 

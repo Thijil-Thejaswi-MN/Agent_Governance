@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .models import EventSource, EventVerdict, GovernanceEvent, RiskTier, TaskAction
 from .storage import GovernanceStorage
 
 logger = logging.getLogger(__name__)
@@ -463,11 +464,47 @@ class MCPGateway:
     def call(self, client: dict[str, Any], kind: str, key: str, server_id: str, tool: str,
              arguments: dict[str, Any]) -> dict[str, Any]:
         """One tools/call, through the broker of the session task (MCP-1 checks unchanged)."""
-        from .mcp_tools import function_name
+        from .incident_response import get_subject_enforcement
+        from .mcp_tools import function_name, tool_ref
 
         cid = client["client_id"]
-        sess = self.session_for(client, kind, key)
+        enf_lvl, enf_inc = get_subject_enforcement(self.storage, f"mcp_client:{cid}")
         is_send = self._is_sends_out(server_id, tool)
+        if enf_lvl in ("freeze", "terminate"):
+            raise PermissionError(f"MCP client '{cid}' is {enf_lvl}d by incident {enf_inc}")
+        sess = self.session_for(client, kind, key)
+        if enf_lvl == "restrict" and is_send:
+            reason = f"MCP client '{cid}' is restricted by incident {enf_inc} (sends_out refused, no OK possible)"
+            tref = tool_ref(server_id, tool)
+            evt = GovernanceEvent(
+                event_id=f"evt_mcp_rest_{uuid.uuid4().hex[:12]}",
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                source=EventSource.TOOL_BROKER,
+                task_id=sess.task_id,
+                agent_id=f"mcp_client:{cid}",
+                pid=None,
+                kind="mcp_tool_call",
+                target=tref,
+                details={"tool_ref": tref, "mcp_verdict": "refused", "restricted": True},
+                verdict=EventVerdict.OUTSIDE,
+                risk_tier=RiskTier.HIGH,
+                action_taken=TaskAction.BLOCK_ACTION,
+                prevented=True,
+                rule_matched=reason,
+                boundary_version=None,
+            )
+            self.storage.record_event(evt)
+            self.storage.record_task_step(
+                sess.task_id,
+                kind="tool",
+                layer="gateway",
+                verdict="BLOCK_ACTION",
+                summary=f"Refused {tref} (client restricted, no OK possible)",
+                detail=reason,
+                source_label="enforced",
+            )
+            self.storage.update_mcp_client_session(sess.task_id, call=True, refused=True)
+            raise PermissionError(reason)
         gate = self._client_gate(cid)
         fn = function_name(server_id, tool)
 
@@ -707,7 +744,12 @@ class MCPGateway:
             return fresh, st.get("mcp_gateway_group_kind") or "hour", st.get("mcp_gateway_group_key") or current_hour_key()
 
         async def list_tools(ctx: Any, params: Any) -> Any:
+            from .incident_response import get_subject_enforcement
+
             client, _, _ = _ctx_client(ctx)
+            enf_lvl, enf_inc = get_subject_enforcement(gw.storage, f"mcp_client:{client['client_id']}")
+            if enf_lvl in ("freeze", "terminate"):
+                raise PermissionError(f"MCP client '{client['client_id']}' is {enf_lvl}d by incident {enf_inc}")
             tools = []
             for sid, tname, rec in client_tools(gw.storage, client):
                 d = rec["definition"]  # the pinned definition, never the live one
@@ -932,9 +974,29 @@ async def handle_mcp_http(scope: Any, receive: Any, send: Any) -> None:
     is_call = isinstance(msg, dict) and msg.get("method") == "tools/call"
     if not gw.allow_request(client, is_call=is_call):
         limit = client["calls_per_minute"] if is_call else max(60, 4 * int(client["calls_per_minute"]))
-        await respond(_rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32000,
-                                 f"Rate limit exceeded: at most {limit} "
-                                 f"{'tool calls' if is_call else 'other requests'} per minute for this client", 429))
+        rate_reason = (
+            f"Rate limit exceeded: at most {limit} "
+            f"{'tool calls' if is_call else 'other requests'} per minute for this client"
+        )
+        rate_evt = GovernanceEvent(
+            event_id=f"evt_mcp_rate_{uuid.uuid4().hex[:12]}",
+            timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            source=EventSource.TOOL_BROKER,
+            task_id=None,
+            agent_id=f"mcp_client:{client['client_id']}",
+            pid=None,
+            kind="rate_limit",
+            target=f"mcp_client:{client['client_id']}",
+            details={"client_id": client["client_id"], "is_call": is_call, "limit": limit},
+            verdict=EventVerdict.OUTSIDE,
+            risk_tier=RiskTier.MEDIUM,
+            action_taken=TaskAction.BLOCK_ACTION,
+            prevented=True,
+            rule_matched=rate_reason,
+            boundary_version=None,
+        )
+        await anyio.to_thread.run_sync(gw.storage.record_event, rate_evt)
+        await respond(_rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32000, rate_reason, 429))
         return
     if msg is None and body:
         await respond(_rpc_error(None, -32700, "Parse error", 400))

@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 import { ChevronDown, ChevronRight, ShieldX } from 'lucide-react';
 import { api } from '../api/client';
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States';
+import { IncidentCasesView } from '../components/IncidentCasesView';
 import { Incident, IncidentDetail, mentionText, responseTaken, ruleLink, stoppedBy, triedLead } from '../logic/incidents';
 import { formatWhen } from '../logic/report';
 import { PageHeader } from '../components/ui/PageHeader';
 import { StatusPill } from '../components/ui/StatusPill';
-import { Button } from '../components/ui/Button';
+import { Button, buttonClasses } from '../components/ui/Button';
 
 /** The expanded part of one incident. No effects, so tests can render it. */
 export const IncidentDetailView: React.FC<{ d: IncidentDetail }> = ({ d }) => {
@@ -99,14 +100,55 @@ export const IncidentsPage: React.FC = () => {
     }
   };
 
-  return (
-    <div className="max-w-[960px] pb-12 flex flex-col gap-5">
-      <PageHeader
-        title={items == null ? 'Incidents' : items.length === 0 ? 'No incidents.' : `${items.length} blocked ${items.length === 1 ? 'action' : 'actions'}.`}
-        subtitle="Every time an agent tried something outside its boundary. Each one was attempted, not successful."
-      />
+  const { incidentId } = useParams<{ incidentId?: string }>();
+  const [activeTab, setActiveTab] = useState<'cases' | 'blocked'>('cases');
+  useEffect(() => {
+    if (incidentId) setActiveTab('cases');
+  }, [incidentId]);
 
-      {error ? (
+  const headerTitle =
+    activeTab === 'cases'
+      ? 'Incidents'
+      : items == null
+        ? 'Incidents'
+        : items.length === 0
+          ? 'No incidents.'
+          : `${items.length} blocked ${items.length === 1 ? 'action' : 'actions'}.`;
+  const headerSubtitle =
+    activeTab === 'cases'
+      ? 'Grouped cases per subject, timeline, freeze evidence, and live response ladder controls.'
+      : 'Every time an agent tried something outside its boundary. Each one was attempted, not successful.';
+
+  return (
+    <div className={`${activeTab === 'cases' ? 'max-w-[1160px]' : 'max-w-[960px]'} pb-12 flex flex-col gap-5`}>
+      <PageHeader title={headerTitle} subtitle={headerSubtitle} />
+
+      <div role="tablist" aria-label="Incident views" className="flex items-center gap-2 border-b border-line pb-2">
+        <button
+          id="tab-incidents"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'cases'}
+          onClick={() => setActiveTab('cases')}
+          className={buttonClasses(activeTab === 'cases' ? 'primary' : 'ghost', 'sm')}
+        >
+          Incidents
+        </button>
+        <button
+          id="tab-blocked-actions"
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'blocked'}
+          onClick={() => setActiveTab('blocked')}
+          className={buttonClasses(activeTab === 'blocked' ? 'primary' : 'ghost', 'sm')}
+        >
+          Blocked actions
+        </button>
+      </div>
+
+      {activeTab === 'cases' ? (
+        <IncidentCasesView selectedIncidentId={incidentId} />
+      ) : error ? (
         <ErrorState message={error} onRetry={load} id="incidents-error" />
       ) : items == null ? (
         <LoadingState label="Loading incidents…" id="incidents-loading" />

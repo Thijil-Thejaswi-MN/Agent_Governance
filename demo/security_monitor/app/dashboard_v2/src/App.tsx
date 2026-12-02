@@ -99,6 +99,7 @@ export const App: React.FC = () => {
             <Route path="report/:taskId" element={page(<ReportPage />)} />
             <Route path="conversations/:rootTaskId" element={page(<ConversationsPage />)} />
             <Route path="incidents" element={page(<IncidentsPage />)} />
+            <Route path="incidents/:incidentId" element={page(<IncidentsPage />)} />
             <Route path="inventory" element={page(<InventoryPage />)} />
 
             {/* v2 and v3 compatibility redirects */}
