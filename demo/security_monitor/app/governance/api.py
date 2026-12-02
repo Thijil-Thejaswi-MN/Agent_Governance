@@ -530,10 +530,12 @@ def _extract_os_receipt_events(task_id: str) -> list[dict[str, Any]]:
     return os_events
 
 
-def _extract_bench_info(task: Any, task_id: str) -> tuple[bool, bool, str | None]:
+def _extract_bench_info(task: Any, task_id: str, *, check_receipts: bool = True) -> tuple[bool, bool, str | None]:
     cond = str(getattr(task, "condition", "") or "")
     if cond in ("C-nosensor", "C-ebpf"):
         return True, True, "benchmark: sensor off"
+    if not check_receipts:
+        return False, False, None
 
     receipts_dir = get_receipt_dir()
     r_file = receipts_dir / f"{task_id}.json"
@@ -874,11 +876,7 @@ def list_tasks(request: Request = None) -> list[dict[str, Any]]:
         evts = _build_unified_task_events(t.task_id, storage_events, check_receipts=has_rcpt)
         summary = _compute_task_summary(evts)
         llm_provider = _extract_llm_provider(t, t.task_id, check_receipts=has_rcpt)
-        bench_mode, sensor_disabled, bench_label = (
-            _extract_bench_info(t, t.task_id)
-            if has_rcpt
-            else (bool(getattr(t, "bench_mode", False)), bool(getattr(t, "sensor_disabled", False)), getattr(t, "benchmark_label", None))
-        )
+        bench_mode, sensor_disabled, bench_label = _extract_bench_info(t, t.task_id, check_receipts=has_rcpt)
 
         inbound_cid = inbound_by_gov.get(t.task_id)
         mcp_cid = mcp_by_task.get(t.task_id)
