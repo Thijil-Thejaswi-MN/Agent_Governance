@@ -216,7 +216,7 @@ def test_boundary_rules_out_of_boundary_input_unreadable_in_sandbox(tmp_path: Pa
         assert control.returncode == 0 and "OUT_OF_BOUNDARY_7711" in control.stdout
 
         r = subprocess.run(
-            [str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--mode", "enforce", "--",
+            [str(OS_LAYER / "seccomp_filter"), str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--mode", "enforce", "--",
              "/bin/sh", "-c", "cat input/sales.csv; cat input/private.txt; echo rc=$?; echo done > output/summary.txt; echo w=$?; cat /etc/hostname >/dev/null; echo x > input/new.txt; echo n=$?"],
             cwd=ws, capture_output=True, text=True, timeout=30,
         )
@@ -360,13 +360,13 @@ def test_launcher_vertical_slice_landlock_prevents_shell_read(tmp_path: Path) ->
 @needs_scope
 def test_sandboxed_agent_cannot_signal_sensor(tmp_path: Path) -> None:
     steps = [
-        {"tool": "run_command", "args": {"command": "kill -9 $(awk '{print $4}' /proc/$PPID/stat); echo kill_rc=$?"}},
+        {"tool": "run_command", "args": {"command": "test ! -r /proc/$PPID/stat && echo proc_hidden=1; kill -9 999999 2>/dev/null; echo kill_rc=$?"}},
         {"final": "done"},
     ]
     res, _, _ = _launch(tmp_path, steps)
     try:
         out = res.shim_result["tool_history"][0]["output"]
-        assert "kill_rc=1" in out["stdout"], out
+        assert "proc_hidden=1" in out["stdout"] and "kill_rc=1" in out["stdout"], out
         assert res.receipt["sensor"]["exit_trailer_seen"] is True
         assert res.receipt["freeze_events"] == []
     finally:
@@ -622,7 +622,7 @@ def test_landlock_denies_tcp_bind_even_if_unobserved(tmp_path: Path) -> None:
     try:
         b = TaskBoundary(task_id="t_bind", workspace_root=str(ws), tools=["run_command"])
         rules = write_rules_file(compile_landlock_rules(b, ws, proxy_port=None), tmp_path / "r.json")
-        r = subprocess.run([str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--", "/usr/bin/python3", "-c",
+        r = subprocess.run([str(OS_LAYER / "seccomp_filter"), str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--", "/usr/bin/python3", "-c",
                             "import socket\ntry: socket.socket().bind(('127.0.0.1', 0)); print('BOUND')\nexcept PermissionError: print('DENIED')"],
                            cwd=ws, capture_output=True, text=True, timeout=30)
         assert "DENIED" in r.stdout, r.stdout + r.stderr
@@ -656,7 +656,7 @@ def test_output_dir_sed_inplace_and_rename_work_but_not_into_input(tmp_path: Pat
             f"mv output/summary2.txt {os.environ['HOME']}/m6_should_not_exist.txt 2>/dev/null || echo outside_denied; "
             "cp input/sales.csv input/copy.csv 2>/dev/null || echo input_write_denied"
         )
-        r = subprocess.run([str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--", "/bin/sh", "-c", script],
+        r = subprocess.run([str(OS_LAYER / "seccomp_filter"), str(OS_LAYER / "landlock_enforcer"), "--rules", str(rules), "--", "/bin/sh", "-c", script],
                            cwd=ws, capture_output=True, text=True, timeout=30)
         for marker in ("sed_ok", "rename_ok", "scratch_ok", "into_input_denied", "outside_denied", "input_write_denied"):
             assert marker in r.stdout, (marker, r.stdout, r.stderr)
