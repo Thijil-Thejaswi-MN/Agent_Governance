@@ -316,7 +316,7 @@ class EBPFShadowSession:
         )
         self.thread.start()
 
-        if not self.registered_event.wait(timeout=2.0):
+        if not self.registered_event.wait(timeout=5.0):
             self.unavailable_reason = "timeout waiting for REGISTERED ack from loader"
             self.stop_event.set()
             if self.sock:

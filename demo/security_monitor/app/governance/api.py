@@ -2554,6 +2554,7 @@ async def preview_expansion(request_id: str, request: Request = None) -> dict[st
         "rule_possible": not is_high_risk_or_escalated(req),
     })
     out["staged"] = _staged_snapshot_for(storage, req) if req.resource_type == "file_write" else None
+    out["flow_summary"] = getattr(req, "action_summary", None)
     other = _unused_single_use_grant(storage, req.task_id, exclude=req.request_id)
     out["once_possible"] = other is None
     out["once_blocked_by"] = other.resource_target if other else None

@@ -211,12 +211,18 @@ def current_hour_key() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H")
 
 
+MAX_WAITING_PER_CLIENT = 4
+GATE_WAIT_TIMEOUT_S = 15.0
+
+
 @dataclass
 class _ClientGate:
     cond: threading.Condition = field(default_factory=threading.Condition)
     inflight: int = 0
     pending_sends_out: int = 0
     sends_out_active: bool = False
+    waiting: int = 0
+    reset_epoch: int = 0
 
 
 @dataclass
@@ -273,6 +279,10 @@ class MCPGateway:
         self._stop = threading.Event()
         self._server: Any = None
         self._manager: Any = None
+        self.max_waiting_per_client = MAX_WAITING_PER_CLIENT
+        self.gate_wait_timeout_s = GATE_WAIT_TIMEOUT_S
+        from concurrent.futures import ThreadPoolExecutor
+        self._call_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="mcp-gw")
 
     # -- rate limit --
     def allow_request(self, client: dict[str, Any], is_call: bool = True) -> bool:
@@ -366,6 +376,10 @@ class MCPGateway:
             if len(live) >= MAX_SESSIONS_TOTAL:
                 raise PermissionError("the gateway is busy: too many open sessions; retry later")
             sess = self._start(client, kind, key)
+            fresh = self.storage.get_mcp_client(client["client_id"])
+            if not fresh or fresh.get("revoked"):
+                self.end(sess, "client_revoked")
+                raise PermissionError(f"MCP client '{client['client_id']}' has been revoked")
             with self._lock:
                 self._sessions[gk] = sess
             self._ensure_sweeper()
@@ -462,17 +476,29 @@ class MCPGateway:
         return sess
 
     def call(self, client: dict[str, Any], kind: str, key: str, server_id: str, tool: str,
-             arguments: dict[str, Any]) -> dict[str, Any]:
+             arguments: dict[str, Any], *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
         """One tools/call, through the broker of the session task (MCP-1 checks unchanged)."""
+        from .broker import ApprovalPendingError
         from .incident_response import get_subject_enforcement
         from .mcp_tools import function_name, tool_ref
 
         cid = client["client_id"]
+        fresh_client = self.storage.get_mcp_client(cid) or client
+        if fresh_client.get("revoked"):
+            raise PermissionError(f"MCP client '{cid}' has been revoked")
         enf_lvl, enf_inc = get_subject_enforcement(self.storage, f"mcp_client:{cid}")
         is_send = self._is_sends_out(server_id, tool)
+        if is_send and not fresh_client.get("allow_sends_out"):
+            raise PermissionError(
+                f"MCP client '{cid}' is not allowed to call sends_out tool '{server_id}/{tool}'"
+            )
         if enf_lvl in ("freeze", "terminate"):
             raise PermissionError(f"MCP client '{cid}' is {enf_lvl}d by incident {enf_inc}")
-        sess = self.session_for(client, kind, key)
+        sess = self.session_for(fresh_client, kind, key)
+        recheck = self.storage.get_mcp_client(cid)
+        if not recheck or recheck.get("revoked"):
+            self.end(sess, "client_revoked")
+            raise PermissionError(f"MCP client '{cid}' has been revoked")
         if enf_lvl == "restrict" and is_send:
             reason = f"MCP client '{cid}' is restricted by incident {enf_inc} (sends_out refused, no OK possible)"
             tref = tool_ref(server_id, tool)
@@ -509,19 +535,45 @@ class MCPGateway:
         fn = function_name(server_id, tool)
 
         with gate.cond:
-            if is_send:
-                # Serialize sends_out calls per client and wait for any in-flight call of this
-                # client so checks never run against stale client labels.
-                gate.pending_sends_out += 1
-                try:
-                    while gate.sends_out_active or gate.inflight > 0:
-                        gate.cond.wait()
-                finally:
-                    gate.pending_sends_out -= 1
-                gate.sends_out_active = True
-            else:
-                while gate.pending_sends_out > 0:
-                    gate.cond.wait()
+            if gate.waiting >= self.max_waiting_per_client:
+                raise ApprovalPendingError(
+                    f"Too many calls waiting for client '{cid}' (limit {self.max_waiting_per_client}); retry later."
+                )
+            gate.waiting += 1
+            wait_entered = True
+            gate_deadline = time.monotonic() + self.gate_wait_timeout_s
+            try:
+                if is_send:
+                    # Serialize sends_out calls per client and wait for any in-flight call of this
+                    # client so checks never run against stale client labels.
+                    gate.pending_sends_out += 1
+                    try:
+                        while gate.sends_out_active or gate.inflight > 0:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise PermissionError("Call cancelled on client disconnect")
+                            rem = gate_deadline - time.monotonic()
+                            if rem <= 0:
+                                raise ApprovalPendingError(
+                                    f"Timed out waiting for client '{cid}' call gate; retry later."
+                                )
+                            gate.cond.wait(timeout=min(0.25, rem))
+                    finally:
+                        gate.pending_sends_out -= 1
+                    gate.sends_out_active = True
+                else:
+                    while gate.pending_sends_out > 0:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise PermissionError("Call cancelled on client disconnect")
+                        rem = gate_deadline - time.monotonic()
+                        if rem <= 0:
+                            raise ApprovalPendingError(
+                                f"Timed out waiting for client '{cid}' call gate; retry later."
+                            )
+                        gate.cond.wait(timeout=min(0.25, rem))
+            except Exception:
+                gate.waiting -= 1
+                gate.cond.notify_all()
+                raise
 
             try:
                 c_integ, c_conf = self.storage.get_mcp_client_labels(cid)
@@ -550,18 +602,21 @@ class MCPGateway:
                     sess.last_used = time.monotonic()
                 gate.inflight += 1
             except Exception:
+                if wait_entered:
+                    gate.waiting -= 1
                 if is_send:
                     gate.sends_out_active = False
-                    gate.cond.notify_all()
+                gate.cond.notify_all()
                 raise
 
         refused = True
         try:
-            out = sess.broker.call_mcp_tool(sess.launcher.live["token"], fn, arguments)
+            out = sess.broker.call_mcp_tool(sess.launcher.live["token"], fn, arguments, cancel_event=cancel_event)
             refused = False
             return out
         finally:
             with gate.cond:
+                gate.waiting = max(0, gate.waiting - 1)
                 try:
                     t_integ, t_conf = self.storage.get_task_context_label(sess.task_id)
                     self.storage.raise_mcp_client_labels(
@@ -592,6 +647,7 @@ class MCPGateway:
         gate = self._client_gate(client_id)
         now_utc = _now_iso()
         with gate.cond:
+            gate.reset_epoch += 1
             updated, prev = self.storage.reset_mcp_client_labels(client_id, reason=reason, reset_by=reset_by)
             if updated is None:
                 return None
@@ -605,9 +661,12 @@ class MCPGateway:
                 "labels": {"integrity": "trusted", "confidentiality": "public"},
             }
             for s in live:
-                self.storage.reset_task_context_label(s.task_id)
                 with s.lock:
-                    s.picked_up_labels_step = False
+                    has_inflight = s.inflight > 0
+                    if not has_inflight:
+                        s.picked_up_labels_step = False
+                if not has_inflight:
+                    self.storage.reset_task_context_label(s.task_id)
                 self.storage.record_event(GovernanceEvent(
                     event_id=f"evt_mcp_reset_{uuid.uuid4().hex[:12]}",
                     timestamp=now_utc,
@@ -721,6 +780,7 @@ class MCPGateway:
             self.end(s, "gateway_shutdown")
         for s in items:
             s.done.wait(timeout=30.0)
+        self._call_pool.shutdown(wait=False)
 
     # -- MCP server (official SDK) --
     def mcp_server(self) -> Any:
@@ -750,9 +810,16 @@ class MCPGateway:
             enf_lvl, enf_inc = get_subject_enforcement(gw.storage, f"mcp_client:{client['client_id']}")
             if enf_lvl in ("freeze", "terminate"):
                 raise PermissionError(f"MCP client '{client['client_id']}' is {enf_lvl}d by incident {enf_inc}")
+            from .conditions import get_condition_switches
+            pinning = bool(get_condition_switches(gw.condition).get("mcp_pinning", True))
             tools = []
             for sid, tname, rec in client_tools(gw.storage, client):
-                d = rec["definition"]  # the pinned definition, never the live one
+                if pinning:
+                    d = rec["definition"]  # the pinned definition
+                else:
+                    srv = gw.storage.get_mcp_server(sid) or {}
+                    disc = next((dt for dt in (srv.get("discovered_tools") or []) if dt.get("name") == tname), None)
+                    d = rec.get("live_definition") or disc or rec["definition"]
                 schema = d.get("inputSchema") or {"type": "object"}
                 if not isinstance(schema, dict) or schema.get("type") != "object":
                     schema = {"type": "object", "properties": {}}
@@ -780,14 +847,22 @@ class MCPGateway:
             if parsed is None:
                 return _err(REFUSED + f"unknown tool {str(params.name)[:120]!r}")
             args = dict(params.arguments or {})
+            cancel_event = threading.Event()
             try:
-                out = await anyio.to_thread.run_sync(gw.call, client, kind, key, parsed[0], parsed[1], args,
-                                                     abandon_on_cancel=True)
-            except ApprovalPendingError as exc:
-                return _err(f"WAITING FOR APPROVAL: {exc}")
-            except PermissionError as exc:
-                return _err(REFUSED + str(exc))
-            except Exception as exc:  # noqa: BLE001 - reported to the client as a tool error
+                import asyncio
+                loop = asyncio.get_running_loop()
+                out = await loop.run_in_executor(
+                    gw._call_pool,
+                    lambda: gw.call(client, kind, key, parsed[0], parsed[1], args, cancel_event=cancel_event),
+                )
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+                    cancel_event.set()
+                    raise
+                if isinstance(exc, ApprovalPendingError):
+                    return _err(f"WAITING FOR APPROVAL: {exc}")
+                if isinstance(exc, PermissionError):
+                    return _err(REFUSED + str(exc))
                 logger.exception("MCP gateway call failed")
                 return _err(REFUSED + f"the call failed ({type(exc).__name__})")
             return types.CallToolResult.model_validate({

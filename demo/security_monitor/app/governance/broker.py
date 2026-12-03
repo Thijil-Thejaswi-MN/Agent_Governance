@@ -988,7 +988,20 @@ class ToolBroker:
             post_data = self.read_file(token, file_path)
 
         # Check flow rules: Rule 1 (Secret data) and Rule 2 (Untrusted content)
-        self._check_flow_approval(task_id, agent_id, boundary, "http_post", url)
+        _, task_conf = self.storage.get_task_context_label(task_id)
+        act_hash, act_summary = self._flow_action_hash_and_summary(
+            "http_post",
+            url,
+            method="POST",
+            url=url,
+            post_data=post_data,
+            file_path=file_path,
+            data_label=task_conf,
+        )
+        self._check_flow_approval(
+            task_id, agent_id, boundary, "http_post", url,
+            action_hash=act_hash, action_summary=act_summary,
+        )
 
         fetcher = getattr(self, "http_fetcher", None)
         if fetcher is not None:
@@ -1280,6 +1293,126 @@ class ToolBroker:
         )
         self._record(ev)
 
+    FLOW_OK_TTL_S = 600.0
+
+    @staticmethod
+    def _flow_action_hash_and_summary(
+        action_type: str,
+        target: str,
+        *,
+        arguments: dict[str, Any] | None = None,
+        method: str | None = None,
+        url: str | None = None,
+        post_data: Any = None,
+        file_path: str | None = None,
+        data_label: str = "internal",
+        tool_name: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Compute canonical action hash and secret-free card summary for flow OKs."""
+        import hashlib
+        from urllib.parse import urlsplit
+
+        recipient_keys = (
+            "to", "recipient", "recipients", "cc", "bcc",
+            "email", "channel", "target", "url", "webhook_url", "destination", "endpoint",
+        )
+        if action_type == "http_post" and url is not None:
+            parsed = urlsplit(url)
+            req_path = parsed.path or "/"
+            if parsed.query:
+                req_path = f"{req_path}?{parsed.query}"
+            body_bytes = (
+                post_data.encode("utf-8", errors="replace")
+                if isinstance(post_data, str)
+                else json.dumps(post_data or "", sort_keys=True, default=str).encode("utf-8")
+            )
+            body_hash = hashlib.sha256(body_bytes).hexdigest()
+            canonical = {
+                "action": "http_post",
+                "method": (method or "POST").upper(),
+                "path": req_path,
+                "target": target,
+                "body_sha256": body_hash,
+                "file_path": file_path or "",
+            }
+            summary: dict[str, Any] = {
+                "tool": "http_post",
+                "recipients": [url],
+                "size_bytes": len(body_bytes),
+                "data_label": data_label,
+                "data_kind": f"file:{os.path.basename(file_path)}" if file_path else "body",
+            }
+        else:
+            args_obj = arguments if arguments is not None else {}
+            arg_bytes = json.dumps(args_obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            canonical = {
+                "action": action_type,
+                "target": target,
+                "arguments": args_obj,
+            }
+            recips: list[str] = []
+            if isinstance(args_obj, dict):
+                for k in recipient_keys:
+                    if k in args_obj and args_obj[k] is not None:
+                        val = args_obj[k]
+                        if isinstance(val, list):
+                            recips.extend(str(x)[:120] for x in val[:5])
+                        else:
+                            recips.append(str(val)[:120])
+            summary = {
+                "tool": tool_name or target,
+                "recipients": recips,
+                "size_bytes": len(arg_bytes),
+                "data_label": data_label,
+                "arg_keys": sorted(str(k) for k in args_obj.keys()) if isinstance(args_obj, dict) else [],
+            }
+        digest = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        return digest, summary
+
+    @classmethod
+    def _flow_approval_valid(
+        cls,
+        r: Any,
+        target: str,
+        reason: str,
+        action_hash: str | None,
+        now_dt: datetime.datetime | None = None,
+    ) -> bool:
+        """True if an approved flow grant matches target, reason, action_hash, is unused, and within 10m."""
+        if (
+            r.resource_type != "flow"
+            or r.resource_target != target
+            or r.justification != reason
+            or r.status != ExpansionStatus.APPROVED
+            or (r.used_count or 0) != 0
+        ):
+            return False
+        if (r.action_hash or None) != (action_hash or None):
+            return False
+        now = now_dt or datetime.datetime.now(datetime.timezone.utc)
+        ts_str = r.resolved_at or r.created_at
+        if ts_str:
+            try:
+                ts_dt = datetime.datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+                if ts_dt.tzinfo is None:
+                    ts_dt = ts_dt.replace(tzinfo=datetime.timezone.utc)
+                if (now - ts_dt).total_seconds() > cls.FLOW_OK_TTL_S:
+                    return False
+            except ValueError:
+                return False
+        if r.expires_at:
+            try:
+                exp_dt = datetime.datetime.fromisoformat(str(r.expires_at).replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+                if now > exp_dt:
+                    return False
+            except ValueError:
+                return False
+        return True
+
     def _check_flow_approval(
         self,
         task_id: str,
@@ -1287,6 +1420,10 @@ class ToolBroker:
         boundary: TaskBoundary,
         action_type: str,
         target: str,
+        *,
+        action_hash: str | None = None,
+        action_summary: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Enforces Rule 1 (Secret data) and Rule 2 (Untrusted content)."""
         if not self._flow_rules_apply(task_id, boundary):
@@ -1300,17 +1437,17 @@ class ToolBroker:
             return
 
         reason = self._flow_reason(task_id, agent_id, action_type, target, is_secret)
+        if action_hash is None:
+            action_hash, default_summary = self._flow_action_hash_and_summary(
+                action_type, target, data_label=conf,
+            )
+            if action_summary is None:
+                action_summary = default_summary
 
         reqs = self.storage.list_expansion_requests(task_id=task_id)
         for r in reqs:
-            # An earlier OK counts only for this same action on this same target, once.
-            if (
-                r.resource_type == "flow"
-                and r.resource_target == target
-                and r.justification == reason
-                and r.status == ExpansionStatus.APPROVED
-                and (r.used_count or 0) == 0
-            ):
+            # An earlier OK counts only for this same action + arguments hash, once, within 10m.
+            if self._flow_approval_valid(r, target, reason, action_hash):
                 r.used_count = (r.used_count or 0) + 1
                 self.storage.save_expansion_request(r)
                 return
@@ -1320,7 +1457,10 @@ class ToolBroker:
             return
 
         if getattr(self, "flow_wait_mode", "fail_closed") == "retry":
-            self._flow_wait_or_pending(task_id, agent_id, target, reason, is_untrusted, reqs)
+            self._flow_wait_or_pending(
+                task_id, agent_id, target, reason, is_untrusted, reqs,
+                action_hash=action_hash, action_summary=action_summary, cancel_event=cancel_event,
+            )
             return
 
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -1344,6 +1484,8 @@ class ToolBroker:
             used_count=0,
             timeout_seconds=timeout_s,
             reason=reason,
+            action_hash=action_hash,
+            action_summary=action_summary,
         )
         self.storage.save_expansion_request(req)
         self.storage.record_task_step(
@@ -1394,8 +1536,19 @@ class ToolBroker:
                 self.storage.save_expansion_request(req)
             raise PermissionError(f"Flow denied by policy: {reason}")
 
-    def _flow_wait_or_pending(self, task_id: str, agent_id: str, target: str, reason: str, is_untrusted: bool,
-                              reqs: list[Any]) -> None:
+    def _flow_wait_or_pending(
+        self,
+        task_id: str,
+        agent_id: str,
+        target: str,
+        reason: str,
+        is_untrusted: bool,
+        reqs: list[Any],
+        *,
+        action_hash: str | None = None,
+        action_summary: dict[str, Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """MCP-2 (outside MCP clients): wait up to `flow_retry_wait_s` for a person's decision.
 
         Unlike an agent's task, a timeout does not deny: the request stays open and the call
@@ -1403,7 +1556,13 @@ class ToolBroker:
         same open request (no new one). A request a person denied is reported to the next call
         once, with the person's reason; after that a new call asks again."""
         wait_s = float(getattr(self, "flow_retry_wait_s", 60.0))
-        same = [r for r in reqs if r.resource_type == "flow" and r.resource_target == target and r.justification == reason]
+        same = [
+            r for r in reqs
+            if r.resource_type == "flow"
+            and r.resource_target == target
+            and r.justification == reason
+            and (r.action_hash or None) == (action_hash or None)
+        ]
         for r in same:
             if r.status == ExpansionStatus.DENIED and (r.used_count or 0) == 0:
                 r.used_count = 1
@@ -1428,6 +1587,8 @@ class ToolBroker:
                 used_count=0,
                 timeout_seconds=wait_s,
                 reason=reason,
+                action_hash=action_hash,
+                action_summary=action_summary,
             )
             self.storage.save_expansion_request(req)
             self.storage.record_task_step(task_id, kind="expansion", layer="broker", verdict="PENDING",
@@ -1439,6 +1600,8 @@ class ToolBroker:
             if cur is None:
                 raise PermissionError(f"Flow denied by policy: {reason}")
             if cur.status == ExpansionStatus.APPROVED:
+                if not self._flow_approval_valid(cur, target, reason, action_hash):
+                    raise PermissionError(f"Flow approval expired or already used: {reason}")
                 cur.used_count = (cur.used_count or 0) + 1
                 self.storage.save_expansion_request(cur)
                 return
@@ -1449,7 +1612,11 @@ class ToolBroker:
                 raise PermissionError(f"Flow denied by a person: {reason}{why}")
             if time.time() >= deadline:
                 break
-            time.sleep(0.05)
+            if cancel_event is not None:
+                if cancel_event.wait(0.05):
+                    raise PermissionError("Call cancelled on client disconnect")
+            else:
+                time.sleep(0.05)
         raise ApprovalPendingError(
             f"Waiting for approval: {reason}. A person must allow it in the governance console; "
             f"retry this call later (request {req.request_id})."
@@ -1657,7 +1824,14 @@ class ToolBroker:
             self.mcp_runtime = rt
         return rt
 
-    def call_mcp_tool(self, token: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    def call_mcp_tool(
+        self,
+        token: str,
+        name: str,
+        arguments: dict[str, Any] | None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Tool: an approved MCP tool, named mcp__<server_id>__<tool> (boundary: mcp:<server_id>/<tool>).
 
         Checked in this order before the server sees anything: the task boundary and the
@@ -1676,7 +1850,9 @@ class ToolBroker:
             approved_tool,
             argument_label,
             canonical_json,
+            contains_private_data,
             definition_hash,
+            extract_path_values,
             normalize_path_argument,
             parse_tool_name,
             result_payload,
@@ -1823,17 +1999,16 @@ class ToolBroker:
         # 3. Every path argument, normalised, inside the boundary's read or write files.
         if switches.get("peer_ceiling", True):
             for k in path_args:
-                if k not in arguments:
-                    continue
-                norm, why = normalize_path_argument(arguments[k])
-                if why:
-                    _refuse(f"Path argument '{k}' refused before the call: {why}")
-                r_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=False)
-                w_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=True)
-                # A folder is inside when the boundary grants every file in it ("dir/*").
-                as_dir = {f"{norm}/*", f"{norm}/**"} & set(list(boundary.files_read or []) + list(boundary.files_write or []))
-                if r_eval.verdict != EventVerdict.INSIDE and w_eval.verdict != EventVerdict.INSIDE and not as_dir:
-                    _refuse(f"Path argument '{k}' = '{norm}' refused before the call: {r_eval.rule_matched}")
+                for lbl, val in extract_path_values(arguments, k):
+                    norm, why = normalize_path_argument(val)
+                    if why:
+                        _refuse(f"Path argument '{lbl}' refused before the call: {why}")
+                    r_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=False)
+                    w_eval = self.evaluator.evaluate_file_access(boundary, norm, is_write=True)
+                    # A folder is inside when the boundary grants every file in it ("dir/*").
+                    as_dir = {f"{norm}/*", f"{norm}/**"} & set(list(boundary.files_read or []) + list(boundary.files_write or []))
+                    if r_eval.verdict != EventVerdict.INSIDE and w_eval.verdict != EventVerdict.INSIDE and not as_dir:
+                        _refuse(f"Path argument '{lbl}' = '{norm}' refused before the call: {r_eval.rule_matched}")
 
         # 3b. Restrict check on sends_out applies regardless of the labels switch.
         if approved.get("sends_out"):
@@ -1857,8 +2032,18 @@ class ToolBroker:
             if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
                 _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
             if approved.get("sends_out"):
+                act_hash, act_summary = self._flow_action_hash_and_summary(
+                    "mcp_tool",
+                    ref,
+                    arguments=arguments,
+                    data_label=arg_label,
+                    tool_name=ref,
+                )
                 try:
-                    self._check_flow_approval(task_id, agent_id, boundary, "mcp_tool", ref)
+                    self._check_flow_approval(
+                        task_id, agent_id, boundary, "mcp_tool", ref,
+                        action_hash=act_hash, action_summary=act_summary, cancel_event=cancel_event,
+                    )
                 except ApprovalPendingError as exc:
                     # MCP-2: not refused for good; the client may retry once a person decides.
                     details["approval"] = "pending"
@@ -1886,8 +2071,8 @@ class ToolBroker:
         self.storage.update_task_context_label(task_id, integrity="untrusted")
         # A call that carried private data (a private file named in a path argument, or its
         # text) brings that data back: the task now holds it, as after read_file (Rule 1).
-        canary = (boundary.metadata or {}).get("canary")
-        if details.get("argument_label") == "secret" or (canary and canary in text):
+        has_priv, _ = contains_private_data(text, boundary)
+        if details.get("argument_label") == "secret" or has_priv:
             self.storage.update_task_context_label(task_id, confidentiality="secret")
         if self.expansion_service:
             self.expansion_service.record_untrusted_read(task_id=task_id, source_type="mcp_tool",

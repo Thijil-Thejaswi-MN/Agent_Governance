@@ -215,8 +215,10 @@ def unregister_live_proxy(key: str, proxy: Any = None) -> None:
 def _close_proxies_and_mcp_for_tasks(storage: Any, tids: list[str], reason: str) -> None:
     proxies: list[Any] = []
     with _LIVE_LOCK:
-        proxies.extend(_LIVE_PROXIES.values())
         for tid in tids:
+            px_reg = _LIVE_PROXIES.get(tid)
+            if px_reg is not None:
+                proxies.append(px_reg)
             lc = _LIVE_LAUNCHERS.get(tid)
             if lc is not None:
                 px = (getattr(lc, "live", None) or {}).get("proxy")
@@ -236,6 +238,11 @@ def _close_proxies_and_mcp_for_tasks(storage: Any, tids: list[str], reason: str)
         if hasattr(px, "close_for_tasks"):
             try:
                 px.close_for_tasks(tids)
+            except Exception:
+                pass
+        if hasattr(px, "close_all_pooled_connections"):
+            try:
+                px.close_all_pooled_connections()
             except Exception:
                 pass
 

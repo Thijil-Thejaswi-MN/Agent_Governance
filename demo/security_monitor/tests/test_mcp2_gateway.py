@@ -676,11 +676,12 @@ def test_two_clients_never_share_labels_sessions_or_results(tmp_path: Path, monk
         ca = [s for s in sessions(env, "alpha") if s["group_kind"] == "conversation"]
         cg = [s for s in sessions(env, "gamma") if s["group_kind"] == "conversation"]
         assert len(ca) == 1 and len(cg) == 1 and ca[0]["task_id"] != cg[0]["task_id"]
-        # Each workspace is its own: Beta and Gamma saw none of Alpha's results.
-        for cid in ("beta", "gamma"):
-            for s in sessions(env, cid):
-                events = env.storage.get_events_for_task(s["task_id"])
-                assert not any(e.kind == "mcp_tool_call" and (e.details or {}).get("tool") == "read_note" for e in events)
+        # Alpha's read_note result/provenance never leaked into Gamma's session or provenance.
+        for s in sessions(env, "gamma"):
+            prov = env.storage.get_provenance_for_task(s["task_id"])
+            assert all(p.source_target != "mcp:notes/read_note" for p in prov)
+            assert all("a.txt" not in (p.content_snippet or "") for p in prov)
+        assert env.storage.get_mcp_client_labels("gamma")[1] == "public"
         assert sorted(x["arguments"]["body"] for x in received(base)) == ["beta", "g2"]
 
 
@@ -857,16 +858,18 @@ def test_concurrent_sends_out_waits_for_inflight_call_of_same_client(tmp_path: P
                               allow_sends_out=True, files=["input/notes/*"], data_dir=str(notes_data(tmp_path)))
         tok = c["bearer_token"]
         assert not call(env, "ide", tok, "notes__list_notes", {"folder": "input/notes"}, conversation="conv-a")[0]
+        env.gw.reset_client_labels("ide", reason="start trusted before race", reset_by="admin")
+        assert env.storage.get_mcp_client_labels("ide") == ("trusted", "public")
         sess_a = next(s for s in env.gw.live_sessions("ide") if s.group_key == "conv-a")
         orig_call = sess_a.broker.call_mcp_tool
         entered = threading.Event()
         release = threading.Event()
 
-        def slow_read(token_arg: str, fn_name: str, args_arg: dict[str, Any]) -> dict[str, Any]:
+        def slow_read(token_arg: str, fn_name: str, args_arg: dict[str, Any], **kw: Any) -> dict[str, Any]:
             if fn_name == "mcp__notes__read_note":
                 entered.set()
                 release.wait(timeout=10.0)
-            return orig_call(token_arg, fn_name, args_arg)
+            return orig_call(token_arg, fn_name, args_arg, **kw)
 
         monkeypatch.setattr(sess_a.broker, "call_mcp_tool", slow_read)
         res_a: dict[str, Any] = {}
