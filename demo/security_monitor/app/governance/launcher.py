@@ -1761,8 +1761,11 @@ class TaskLauncher:
         os.write(token_w, token.encode())
         os.close(token_w)
         offered_tools = _offered_tools(spec)
+        from .conditions import get_condition_switches
+        pinning_on = bool(get_condition_switches(cond).get("mcp_pinning", True))
         mcp_functions = offered_mcp_functions(self.storage, list(boundary.tools or []),
-                                              (boundary.metadata or {}).get("agent_tool_limit"))
+                                              (boundary.metadata or {}).get("agent_tool_limit"),
+                                              pinning=pinning_on)
         if mcp_functions and not is_direct:
             from .llm_agent import GOVERNED_TOOLS_SCHEMA
 

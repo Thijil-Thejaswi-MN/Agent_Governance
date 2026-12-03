@@ -33,14 +33,20 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
+import anyio
 from mcp import Client, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp.client.stdio import get_default_environment
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.message import SessionMessage
+from mcp.types import JSONRPCMessage
+from pydantic import TypeAdapter
+
+_JSONRPC_ADAPTER = TypeAdapter(JSONRPCMessage)
 
 from .mcp_tools import (
     MAX_RESULT_BYTES,
@@ -144,16 +150,117 @@ def _stdio_chain(*, status_file: Path, rules_file: Path, command: str, args: lis
     return chain
 
 
-async def _list_all(client: Client) -> list[Any]:
+async def _list_all(client: Client, *, force_refresh: bool = False) -> list[Any]:
     tools: list[Any] = []
     cursor = None
+    mode = "refresh" if force_refresh else "use"
     for _ in range(16):
-        page = await client.list_tools(cursor=cursor)
+        page = await client.list_tools(cursor=cursor, cache_mode=mode)
         tools.extend(page.tools)
         cursor = page.next_cursor
         if not cursor:
             break
     return tools
+
+
+@asynccontextmanager
+async def bounded_stdio_client(
+    server: StdioServerParameters,
+    *,
+    errlog: Any = sys.stderr,
+    max_bytes: int = MAX_RESULT_BYTES,
+) -> AsyncIterator[tuple[Any, Any]]:
+    """stdio_client with a hard per-message and per-call byte limit before JSON parsing (MCP-7)."""
+    env = get_default_environment() | (server.env or {})
+    process = await anyio.open_process(
+        [server.command, *server.args],
+        env=env,
+        cwd=server.cwd,
+        stderr=errlog,
+    )
+    read_writer, read_stream = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    write_stream, write_reader = anyio.create_memory_object_stream[SessionMessage](0)
+    call_bytes = [0]
+
+    async def _stdout_reader() -> None:
+        assert process.stdout is not None
+        buf = bytearray()
+        try:
+            async with read_writer:
+                while True:
+                    chunk = await process.stdout.receive(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl < 0:
+                            if len(buf) > max_bytes or call_bytes[0] + len(buf) > max_bytes:
+                                await read_writer.send(
+                                    MCPToolError(f"MCP stdio response exceeded {max_bytes} byte limit before parsing")
+                                )
+                                try:
+                                    process.kill()
+                                except Exception:
+                                    pass
+                                return
+                            break
+                        line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        call_bytes[0] += len(line) + 1
+                        if len(line) > max_bytes or call_bytes[0] > max_bytes:
+                            await read_writer.send(
+                                MCPToolError(f"MCP stdio response exceeded {max_bytes} byte limit before parsing")
+                            )
+                            try:
+                                process.kill()
+                            except Exception:
+                                pass
+                            return
+                        text = line.decode("utf-8", errors="replace").strip()
+                        if not text:
+                            continue
+                        try:
+                            msg = _JSONRPC_ADAPTER.validate_json(text)
+                            await read_writer.send(SessionMessage(msg))
+                        except Exception as exc:
+                            await read_writer.send(exc)
+        except (anyio.ClosedResourceError, anyio.EndOfStream):
+            pass
+
+    async def _stdin_writer() -> None:
+        assert process.stdin is not None
+        try:
+            async with write_reader:
+                async for session_msg in write_reader:
+                    call_bytes[0] = 0
+                    payload = session_msg.message.model_dump_json(by_alias=True, exclude_none=True)
+                    await process.stdin.send((payload + "\n").encode("utf-8"))
+        except anyio.ClosedResourceError:
+            pass
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_stdout_reader)
+            tg.start_soon(_stdin_writer)
+            try:
+                yield read_stream, write_stream
+            finally:
+                tg.cancel_scope.cancel()
+    finally:
+        try:
+            if process.stdin:
+                await process.stdin.aclose()
+        except Exception:
+            pass
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        try:
+            await process.aclose()
+        except Exception:
+            pass
 
 
 def discover_tools(storage: GovernanceStorage, rec: dict[str, Any], timeout: float = 15.0) -> list[Any]:
@@ -174,7 +281,7 @@ def discover_tools(storage: GovernanceStorage, rec: dict[str, Any], timeout: flo
                                            env={"HOME": str(tmp), "TMPDIR": str(tmp)})
 
             async def _go() -> list[Any]:
-                async with Client(stdio_client(params, errlog=errlog), read_timeout_seconds=timeout) as c:
+                async with Client(bounded_stdio_client(params, errlog=errlog), read_timeout_seconds=timeout) as c:
                     return await _list_all(c)
 
             try:
@@ -389,7 +496,7 @@ class MCPTaskRuntime:
             errlog = open(conn.stderr_path, "w", encoding="utf-8")
             params = StdioServerParameters(command=rec["command"], args=list(rec.get("args") or []), cwd=cwd)
             try:
-                self._launch(conn, lambda: Client(stdio_client(params, errlog=errlog), read_timeout_seconds=timeout), timeout)
+                self._launch(conn, lambda: Client(bounded_stdio_client(params, errlog=errlog), read_timeout_seconds=timeout), timeout)
             except Exception as exc:
                 raise MCPToolError(f"MCP server '{sid}' failed to start: {_tail(conn.stderr_path) or _flatten(exc)}") from exc
             return conn
@@ -484,7 +591,7 @@ class MCPTaskRuntime:
                 env[k] = os.environ[k]
         params = StdioServerParameters(command=chain[0], args=chain[1:], cwd=str(ctx.workspace), env=env)
         try:
-            self._launch(conn, lambda: Client(stdio_client(params, errlog=errlog), read_timeout_seconds=timeout), timeout)
+            self._launch(conn, lambda: Client(bounded_stdio_client(params, errlog=errlog), read_timeout_seconds=timeout), timeout)
         except Exception as exc:
             msg = _tail(conn.stderr_path) or _flatten(exc)
             self._teardown(conn, "start_failed")
@@ -598,7 +705,7 @@ class MCPTaskRuntime:
             if conn.client is None:
                 raise MCPToolError(f"MCP server '{conn.server_id}' is not running")
             async with conn.lock:
-                return await asyncio.wait_for(_list_all(conn.client), timeout=timeout)
+                return await asyncio.wait_for(_list_all(conn.client, force_refresh=True), timeout=timeout)
 
         try:
             return loop.run(_go(), timeout=timeout + 1.0)

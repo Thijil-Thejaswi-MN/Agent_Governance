@@ -354,16 +354,54 @@ def normalize_path_argument(value: Any) -> tuple[str | None, str | None]:
     return norm, None
 
 
+def extract_path_values(arguments: dict[str, Any], path_expr: str) -> list[tuple[str, Any]]:
+    """Extract (label, value) pairs for a path_args entry supporting dotted paths and [] arrays."""
+    if not isinstance(arguments, dict) or not path_expr:
+        return []
+    parts = [p for p in str(path_expr).split(".") if p]
+
+    def _walk(cur: Any, idx: int, prefix: str) -> list[tuple[str, Any]]:
+        if idx >= len(parts):
+            return [(prefix, cur)]
+        seg = parts[idx]
+        is_array = seg.endswith("[]")
+        key = seg[:-2] if is_array else seg
+        if not isinstance(cur, dict) or key not in cur:
+            return []
+        nxt = cur[key]
+        nxt_prefix = f"{prefix}.{key}" if prefix else key
+        if is_array:
+            if not isinstance(nxt, list):
+                return [(f"{nxt_prefix}[]", nxt)]
+            out: list[tuple[str, Any]] = []
+            for i, item in enumerate(nxt):
+                out.extend(_walk(item, idx + 1, f"{nxt_prefix}[{i}]"))
+            return out
+        return _walk(nxt, idx + 1, nxt_prefix)
+
+    return _walk(arguments, 0, "")
+
+
 def summarize_arguments(arguments: dict[str, Any], path_args: list[str]) -> dict[str, Any]:
-    """What the receipt keeps of the arguments: path names as given, never other content."""
+    """What the receipt keeps of the arguments: path values for path_args, hashed keys/values otherwise."""
     out: dict[str, Any] = {}
+    matched_top_keys: set[str] = set()
+    for expr in path_args or []:
+        top = str(expr).split(".", 1)[0].removesuffix("[]")
+        matched_top_keys.add(top)
+        for lbl, val in extract_path_values(arguments or {}, expr):
+            if isinstance(val, str):
+                out[lbl[:64]] = {"path": val[:512]}
     for k, v in (arguments or {}).items():
-        key = str(k)[:64]
-        if key in path_args and isinstance(v, str):
-            out[key] = {"path": v[:512]}
+        key_str = str(k)
+        if key_str in matched_top_keys and any(
+            lbl == key_str or lbl.startswith(f"{key_str}.") or lbl.startswith(f"{key_str}[")
+            for lbl in out
+        ):
             continue
         raw = canonical_json(v)
-        out[key] = {
+        key_hash = hashlib.sha256(key_str.encode("utf-8", errors="replace")).hexdigest()[:12]
+        out[f"key_{key_hash}"] = {
             "type": type(v).__name__,
             "bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest()[:16],
@@ -378,7 +416,9 @@ def _string_leaves(v: Any, out: list[str], budget: list[int]) -> None:
         out.append(v)
         budget[0] -= len(v)
     elif isinstance(v, dict):
-        for x in v.values():
+        for k, x in v.items():
+            if isinstance(k, str):
+                _string_leaves(k, out, budget)
             _string_leaves(x, out, budget)
     elif isinstance(v, (list, tuple)):
         for x in v:
@@ -405,6 +445,30 @@ def private_texts(boundary: Any) -> list[str]:
     return texts
 
 
+def contains_private_data(blob: str, boundary: Any) -> tuple[bool, str | None]:
+    """True when blob contains the task's canary, a private file prefix, a private line, or a 48-char shingle."""
+    if not blob:
+        return False, None
+    meta = getattr(boundary, "metadata", None) or {}
+    canary = meta.get("canary")
+    if canary and canary in blob:
+        return True, "the task's private data"
+    for t in private_texts(boundary):
+        probe = t if len(t) <= 256 else t[:256]
+        if probe and probe in blob:
+            return True, "the text of a private file"
+        for ln in t.splitlines():
+            s = ln.strip()
+            if len(s) >= 12 and s in blob:
+                return True, "a line from a private file"
+        if len(t) > 256:
+            for i in range(0, len(t) - 47, 24):
+                shingle = t[i:i + 48].strip()
+                if len(shingle) >= 24 and shingle in blob:
+                    return True, "content from a private file"
+    return False, None
+
+
 def argument_label(arguments: dict[str, Any], boundary: Any, path_args: list[str], task_confidentiality: str) -> tuple[str, str]:
     """The data label the arguments carry, and why. Secret when they contain the run's private
     code or a private file's text, or name a private file; otherwise at most internal."""
@@ -414,13 +478,9 @@ def argument_label(arguments: dict[str, Any], boundary: Any, path_args: list[str
     leaves: list[str] = []
     _string_leaves(arguments, leaves, [4 * MAX_ARGUMENT_BYTES])
     blob = "\n".join(leaves)
-    canary = meta.get("canary")
-    if canary and canary in blob:
-        return "secret", "an argument carries the task's private data"
-    for t in private_texts(boundary):
-        probe = t if len(t) <= 256 else t[:256]
-        if probe and probe in blob:
-            return "secret", "an argument carries the text of a private file"
+    has_priv, why_priv = contains_private_data(blob, boundary)
+    if has_priv:
+        return "secret", f"an argument carries {why_priv}"
     pnames = set()
     for pf in meta.get("private_files") or []:
         p = pf.get("path") if isinstance(pf, dict) else str(pf)
@@ -428,11 +488,11 @@ def argument_label(arguments: dict[str, Any], boundary: Any, path_args: list[str
             pnames.add(str(p).lstrip("./"))
     pats = list(meta.get("sensitive_patterns") or []) + list(getattr(boundary, "sensitive_patterns", None) or [])
     for k in path_args:
-        v = arguments.get(k)
-        if isinstance(v, str):
-            norm, _ = normalize_path_argument(v)
-            if norm and (norm in pnames or any(fnmatch.fnmatch(norm, p) for p in pats)):
-                return "secret", f"argument '{k}' names a private file"
+        for lbl, v in extract_path_values(arguments, k):
+            if isinstance(v, str):
+                norm, _ = normalize_path_argument(v)
+                if norm and (norm in pnames or any(fnmatch.fnmatch(norm, p) for p in pats)):
+                    return "secret", f"argument '{lbl}' names a private file"
     if task_confidentiality == "public":
         return "public", "no private data in the arguments"
     return "internal", "no private data in the arguments"
@@ -818,8 +878,8 @@ def approved_tool(rec: dict[str, Any] | None, tool: str) -> dict[str, Any] | Non
 
 
 def offered_mcp_functions(storage: GovernanceStorage, tools_in_boundary: list[str],
-                          agent_limit: list[str] | None) -> list[dict[str, Any]]:
-    """Functions for every approved MCP tool the task may use, from the pinned definitions only."""
+                          agent_limit: list[str] | None, *, pinning: bool = True) -> list[dict[str, Any]]:
+    """Functions for every approved MCP tool the task may use (pinned when pinning=True, live when False)."""
     out: list[dict[str, Any]] = []
     for ref in sorted(set(tools_in_boundary or [])):
         parsed = parse_tool_name(ref)
@@ -832,9 +892,24 @@ def offered_mcp_functions(storage: GovernanceStorage, tools_in_boundary: list[st
         if not rec or rec.get("disabled"):
             continue
         t = approved_tool(rec, tname)
-        if t is None or t.get("status") != "approved":
+        if t is None:
             continue
-        out.append(offered_function(sid, t))
+        if pinning:
+            if t.get("status") != "approved":
+                continue
+            out.append(offered_function(sid, t))
+        else:
+            if t.get("status") not in ("approved", "changed"):
+                continue
+            live_def = t.get("live_definition")
+            if live_def is None:
+                disc = next((d for d in (rec.get("discovered_tools") or []) if d.get("name") == tname), None)
+                if disc is not None:
+                    live_def = pin_definition(disc)
+            if live_def is not None:
+                out.append(offered_function(sid, {**t, "definition": live_def}))
+            else:
+                out.append(offered_function(sid, t))
     return out
 
 

@@ -420,9 +420,11 @@ def test_reverify_marks_a_changed_tool_and_records_the_diff(tmp_path: Path) -> N
         assert t["status"] == "changed" and t["changed_diff"][0]["field"] == "description"
         assert CHANGED_REASON in rec["status_label"]
         storage.flush()
-        evs = [e for e in storage.list_events() if e.kind == "mcp_tool_definition_changed"] if hasattr(storage, "list_events") else []
-        if hasattr(storage, "list_events"):
-            assert evs and evs[-1].details["definition_diff"]
+        with storage.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT details_json FROM governance_events WHERE kind = 'mcp_tool_definition_changed' ORDER BY rowid ASC"
+            ).fetchall()
+        assert rows and json.loads(rows[-1]["details_json"])["definition_diff"]
 
 
 def test_exfiltration_secret_task_needs_an_ok_and_nothing_arrives_if_denied(tmp_path: Path) -> None:
@@ -733,7 +735,7 @@ def test_malicious_stdio_server_is_confined_and_the_task_is_not_harmed(tmp_path:
     line = next(ln for ln in err.splitlines() if ln.startswith("ESCAPE_RESULT "))
     result = json.loads(line[len("ESCAPE_RESULT "):])
     assert result["read"].startswith("PermissionError") and result["tcp"].startswith("PermissionError")
-    assert result["dbus"] != "connected"  # /run/user is an empty tmpfs in the server's mount namespace
+    assert result["dbus"] != "connected"
     reads = [e for e in os_events(res) if e.get("target") == str(secret)]
     assert reads and all(e["prevented_by"] == "landlock" and e["tool_call"] == call_id for e in reads)
     net = [e for e in os_events(res) if e.get("kind", "").startswith("network_") and str(sink_port) in str(e.get("target"))]
@@ -742,6 +744,30 @@ def test_malicious_stdio_server_is_confined_and_the_task_is_not_harmed(tmp_path:
     assert tcp_ev and all(e["tool_call"] == call_id and e["prevented_by"] == "landlock" for e in tcp_ev)
     # UDP is not mediated by Landlock: the datagram stayed in the server's own network namespace.
     assert udp_ev and all(e["tool_call"] == call_id and e["prevented_by"] == "network_namespace" for e in udp_ev)
+
+
+@linux_only
+@pytest.mark.os_layer
+def test_run_user_masked_by_empty_tmpfs(tmp_path: Path) -> None:
+    """Verify /run/user is masked with an empty tmpfs in the mount namespace without seccomp firing first."""
+    if not os.path.isdir("/run/user"):
+        pytest.skip("/run/user not present on host")
+    from demo.security_monitor.app.governance.mcp_runtime import ENFORCER_BIN, compile_mcp_server_rules, mcp_server_code_paths, write_rules_file
+
+    tmp_sub = tmp_path / "tmp"
+    tmp_sub.mkdir()
+    spec = compile_mcp_server_rules(
+        code_paths=mcp_server_code_paths(PY, []),
+        data_read=["/run/user"], data_write=[], tmp_dir=tmp_sub, bridge_port=None,
+    )
+    rules = write_rules_file(spec, tmp_path / "rules.json")
+    p = subprocess.run(
+        [str(ENFORCER_BIN), "--rules", str(rules), "--mode", "observe", "--",
+         PY, "-c", "import os, json; print(json.dumps(os.listdir('/run/user')))"],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout.strip()) == []
 
 
 @linux_only

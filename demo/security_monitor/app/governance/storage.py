@@ -305,6 +305,14 @@ class GovernanceStorage:
                 cursor.execute("ALTER TABLE governance_expansions ADD COLUMN expires_at TEXT")
             except Exception:
                 pass
+            try:
+                cursor.execute("ALTER TABLE governance_expansions ADD COLUMN action_hash TEXT")
+            except Exception:
+                pass
+            try:
+                cursor.execute("ALTER TABLE governance_expansions ADD COLUMN action_summary_json TEXT")
+            except Exception:
+                pass
 
             # 7. Task OS identity (M6): task_id <-> cgroup path read from /proc/<pid>/cgroup
             cursor.execute("""
@@ -1363,15 +1371,18 @@ class GovernanceStorage:
                     request_id, task_id, agent_id, resource_type, resource_target,
                     justification, baseline_risk_tier, effective_risk_tier,
                     escalated_by_provenance, status, created_at, resolved_at,
-                    resolved_by, single_use, used_count, timeout_seconds, reason, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    resolved_by, single_use, used_count, timeout_seconds, reason, expires_at,
+                    action_hash, action_summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(request_id) DO UPDATE SET
                     status=excluded.status,
                     resolved_at=coalesce(excluded.resolved_at, governance_expansions.resolved_at),
                     resolved_by=coalesce(excluded.resolved_by, governance_expansions.resolved_by),
                     used_count=excluded.used_count,
                     reason=coalesce(excluded.reason, governance_expansions.reason),
-                    expires_at=coalesce(excluded.expires_at, governance_expansions.expires_at)
+                    expires_at=coalesce(excluded.expires_at, governance_expansions.expires_at),
+                    action_hash=coalesce(excluded.action_hash, governance_expansions.action_hash),
+                    action_summary_json=coalesce(excluded.action_summary_json, governance_expansions.action_summary_json)
                 """,
                 (
                     req.request_id,
@@ -1392,6 +1403,8 @@ class GovernanceStorage:
                     req.timeout_seconds,
                     req.reason,
                     req.expires_at,
+                    req.action_hash,
+                    json.dumps(req.action_summary) if req.action_summary is not None else None,
                 ),
             )
             conn.commit()
@@ -1474,6 +1487,12 @@ class GovernanceStorage:
             timeout_seconds=float(r["timeout_seconds"]),
             reason=r["reason"] if "reason" in r.keys() else None,
             expires_at=r["expires_at"] if "expires_at" in r.keys() else None,
+            action_hash=r["action_hash"] if "action_hash" in r.keys() else None,
+            action_summary=(
+                json.loads(r["action_summary_json"])
+                if "action_summary_json" in r.keys() and r["action_summary_json"]
+                else None
+            ),
         )
 
 

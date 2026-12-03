@@ -163,3 +163,6 @@ class ExpansionRequest(BaseModel):
     reason: str | None = None
     # "Allow for N minutes": when the grant ends on its own (ISO time). None: it ends with the run.
     expires_at: str | None = None
+    # MCP-1: canonical hash of arguments/request and sanitized summary for approval cards.
+    action_hash: str | None = None
+    action_summary: dict[str, Any] | None = None
