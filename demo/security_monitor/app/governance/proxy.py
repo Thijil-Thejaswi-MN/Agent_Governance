@@ -101,6 +101,40 @@ class EgressProxyServer:
             self._active_tunnels.pop(task_id, None)
         return closed
 
+    def close_all_pooled_connections(self) -> int:
+        """Close all idle pooled upstream connections so restricted tasks cannot reuse them."""
+        closed = 0
+        for pool in self._upstream_pool.values():
+            for item in pool:
+                try:
+                    item[1].close()
+                    closed += 1
+                except Exception:
+                    pass
+        self._upstream_pool.clear()
+        return closed
+
+    def close_for_tasks(self, task_ids: list[str]) -> int:
+        """Thread-safe: close active CONNECT tunnels for task_ids and clear pooled upstream connections."""
+        tids = [t for t in task_ids if t]
+
+        def _do() -> int:
+            n = 0
+            for tid in tids:
+                n += self.close_tunnels(tid)
+            n += self.close_all_pooled_connections()
+            return n
+
+        if self.server is not None:
+            try:
+                loop = self.server.get_loop()
+                if loop.is_running():
+                    loop.call_soon_threadsafe(_do)
+                    return len(tids)
+            except Exception:
+                pass
+        return _do()
+
     def cache_dns(self, host: str, ips: list[str], ttl: int = 60) -> None:
         """Explicitly caches DNS resolution with TTL clamped between 5 s and 300 s."""
         clamped_ttl = max(5, min(300, ttl))
@@ -906,6 +940,7 @@ class EgressProxyServer:
                     self._active_tunnels[task_id].append(tun_entry)
 
                     async def forward(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                        last_check = time.monotonic()
                         try:
                             while True:
                                 data = await src.read(4096)
@@ -913,6 +948,13 @@ class EgressProxyServer:
                                     break
                                 if not self._is_proxy_token_active(task_token):
                                     break
+                                now_m = time.monotonic()
+                                if now_m - last_check >= 1.0:
+                                    last_check = now_m
+                                    from .incident_response import is_task_restricted
+
+                                    if is_task_restricted(self.storage, task_id)[0] or self.storage.is_task_frozen(task_id):
+                                        break
                                 dst.write(data)
                                 await dst.drain()
                         except Exception:

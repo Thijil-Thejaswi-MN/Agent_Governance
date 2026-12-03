@@ -562,9 +562,13 @@ class GovernanceStorage:
                 CREATE TABLE IF NOT EXISTS task_freezes (
                     task_id TEXT PRIMARY KEY,
                     reason TEXT,
-                    frozen_at TEXT NOT NULL
+                    frozen_at TEXT NOT NULL,
+                    fail_closed INTEGER NOT NULL DEFAULT 0
                 )
             """)
+            tf_cols = {row[1] for row in cursor.execute("PRAGMA table_info(task_freezes)").fetchall()}
+            if "fail_closed" not in tf_cols:
+                cursor.execute("ALTER TABLE task_freezes ADD COLUMN fail_closed INTEGER NOT NULL DEFAULT 0")
 
             # 14. Task Context Labels (Integrity and Confidentiality tracking)
             cursor.execute("""
@@ -2354,21 +2358,34 @@ class GovernanceStorage:
                 return TaskContextLabel(str(row["integrity"]), str(row["confidentiality"]))
             return TaskContextLabel("trusted", "public")
 
-    def record_task_freeze(self, task_id: str, reason: str = "") -> None:
+    def record_task_freeze(self, task_id: str, reason: str = "", *, fail_closed: bool = False) -> None:
         """Marks a task as frozen for the control-plane check made before any child starts.
 
         Kept in its own table so the task timeline is not given a second freeze step
         (the launcher already reports freezes in the record)."""
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        fc = 1 if fail_closed else 0
         with self.get_connection() as conn:
             conn.execute(
                 """
-                INSERT INTO task_freezes (task_id, reason, frozen_at) VALUES (?, ?, ?)
-                ON CONFLICT(task_id) DO NOTHING
+                INSERT INTO task_freezes (task_id, reason, frozen_at, fail_closed) VALUES (?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    fail_closed = MAX(task_freezes.fail_closed, excluded.fail_closed)
                 """,
-                (task_id, reason or "", now_utc),
+                (task_id, reason or "", now_utc, fc),
             )
             conn.commit()
+
+    def has_fail_closed_freeze(self, task_ids: list[str]) -> bool:
+        if not task_ids:
+            return False
+        placeholders = ",".join("?" for _ in task_ids)
+        with self.get_connection() as conn:
+            r = conn.execute(
+                f"SELECT 1 FROM task_freezes WHERE task_id IN ({placeholders}) AND fail_closed = 1 LIMIT 1",
+                tuple(task_ids),
+            ).fetchone()
+            return r is not None
 
     def clear_task_freezes(self, task_ids: list[str]) -> None:
         if not task_ids:
@@ -3427,9 +3444,10 @@ class GovernanceStorage:
         with self.get_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM siem_outbox
-                WHERE status = 'pending' AND next_attempt_at <= ?
-                ORDER BY id ASC LIMIT ?
+                SELECT o.* FROM siem_outbox o
+                JOIN siem_config c ON c.sink = o.sink
+                WHERE o.status = 'pending' AND c.enabled = 1 AND o.next_attempt_at <= ?
+                ORDER BY o.id ASC LIMIT ?
                 """,
                 (now_ep, int(limit)),
             ).fetchall()

@@ -683,7 +683,7 @@ def test_mcp_rug_pull_restricts_whole_server_until_reapproved(isolated_api) -> N
 # 6 & 7. MCP-2 client, outside_caller, outside_agent triggers + enforcement
 # ---------------------------------------------------------------------------
 
-def test_mcp2_client_ladder_label_ceiling_and_rate_limit(isolated_api) -> None:
+def test_mcp2_client_ladder_label_ceiling_and_rate_limit(isolated_api, tmp_path: Path) -> None:
     storage, client = isolated_api
     reg = MCPServerRegistry(storage)
     reg.register(
@@ -725,16 +725,16 @@ def test_mcp2_client_ladder_label_ceiling_and_rate_limit(isolated_api) -> None:
     inc = ir_mod.get_open_incident(storage, "mcp_client:cli-alpha")
     assert inc is not None and inc["response_level"] == "restrict"
 
-    gw = MCPGateway(storage)
-
-    class FakeSess:
-        task_id = "task_fake_mcp2"
-
-    gw.session_for = lambda c, k, key: FakeSess()  # type: ignore[method-assign]
-    gw._is_sends_out = lambda sid, tool: tool == "send_it"  # type: ignore[method-assign]
-
-    with pytest.raises(PermissionError, match="sends_out refused, no OK possible"):
-        gw.call(created, "hour", "2026-01-01-00", "notes", "send_it", {})
+    gw = MCPGateway(
+        storage,
+        workspace_base=tmp_path / "gw_ws",
+        receipts_dir=tmp_path / "gw_rcpts",
+    )
+    try:
+        with pytest.raises(PermissionError, match="sends_out refused, no OK possible"):
+            gw.call(created, "hour", "2026-01-01-00", "notes", "list_notes", {"folder": "input"})
+    finally:
+        gw.shutdown()
 
     r_term = client.post(
         f"/api/governance/incidents/{inc['incident_id']}/response",

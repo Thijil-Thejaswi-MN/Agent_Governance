@@ -12,6 +12,8 @@ import re
 import socketserver
 import sys
 import threading
+import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -43,11 +45,12 @@ def parse_rfc5424_message(raw: bytes | str) -> dict[str, Any]:
     }
 
 
-def verify_webhook_signature(secret: str, raw_body: bytes, header_sig: str) -> bool:
-    """Verify X-AG-Signature header ('sha256=<hex>')."""
-    if not secret or not header_sig.startswith("sha256="):
+def verify_webhook_signature(secret: str, raw_body: bytes, header_sig: str, timestamp: str = "") -> bool:
+    """Verify X-AG-Signature header ('sha256=<hex>') over timestamp.raw_body."""
+    if not secret or not header_sig.startswith("sha256=") or not timestamp:
         return False
-    expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    signed = timestamp.encode("utf-8") + b"." + raw_body
+    expected = "sha256=" + hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, header_sig.strip())
 
 
@@ -56,6 +59,7 @@ class SiemReceiverState:
         self.secret = secret
         self.events: list[dict[str, Any]] = []
         self.rejected: list[dict[str, Any]] = []
+        self._seen_event_ids: set[str] = set()
         self._lock = threading.Lock()
         self._on_event = on_event
 
@@ -79,12 +83,26 @@ def _make_http_handler(state: SiemReceiverState) -> type[BaseHTTPRequestHandler]
             raw_body = self.rfile.read(length)
             sig = self.headers.get("X-AG-Signature", "")
             ts = self.headers.get("X-AG-Timestamp", "")
-            if state.secret and not verify_webhook_signature(state.secret, raw_body, sig):
-                state.record_rejected("invalid_signature")
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b'{"error":"invalid signature"}')
-                return
+            if state.secret:
+                try:
+                    ts_val = float(ts)
+                except ValueError:
+                    try:
+                        ts_val = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        ts_val = -1.0
+                if ts_val <= 0 or abs(time.time() - ts_val) > 300.0:
+                    state.record_rejected("stale_timestamp")
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"stale timestamp"}')
+                    return
+                if not verify_webhook_signature(state.secret, raw_body, sig, ts):
+                    state.record_rejected("invalid_signature")
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"invalid signature"}')
+                    return
             try:
                 payload = json.loads(raw_body.decode("utf-8"))
             except Exception:
@@ -92,6 +110,16 @@ def _make_http_handler(state: SiemReceiverState) -> type[BaseHTTPRequestHandler]
                 self.send_response(400)
                 self.end_headers()
                 return
+            ev_id = payload.get("event_id") if isinstance(payload, dict) else None
+            if state.secret and ev_id:
+                with state._lock:
+                    if ev_id in state._seen_event_ids:
+                        state.record_rejected("replay")
+                        self.send_response(409)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"replay"}')
+                        return
+                    state._seen_event_ids.add(str(ev_id))
             state.record({
                 "transport": "webhook",
                 "timestamp": ts,

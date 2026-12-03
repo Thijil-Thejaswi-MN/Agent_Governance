@@ -38,9 +38,10 @@ Policies are stored versioned in `incident_policies` and edited by administrator
 ## Whole-Tree Freeze, Holding, and Fail-Closed Rules
 
 - **Whole-tree freeze (`C` with `incident_response` enabled)**: Freezing any task freezes the entire task tree (`root_task_id` plus descendants and attached MCP servers), records `origin_task_id` and `trigger_to_frozen_ms`, collects tree evidence (`/proc` PIDs/exes/cmdlines, cgroup memory/PID stats, last 20 events), and holds the frozen cgroup up to `INCIDENT_HOLD_S` (default `900` s) so a person can inspect the incident. If held until `INCIDENT_HOLD_S` expires, processes are killed with `"hold time ended"`, delegation tokens are revoked, and the incident moves to `terminate`.
+- **`restrict` vs `run_command` processes and `contained_at`**: `restrict` does not kill existing `run_command` processes — workspace file reads/writes continue to work, while open egress proxy tunnels/pooled connections, MCP HTTP sessions, outbound A2A polling, and new `sends_out`/network/delegation calls are closed and refused. `contained_at` records the first timestamp at which an incident reaches `restrict` or above (`restrict`, `freeze`, or `terminate`).
 - **Resuming a freeze**: Only an administrator may lower a response level or resume a freeze. Resuming a non-fail-closed freeze thaws the tree's cgroups and moves the level to `restrict` (never directly to `observe`).
 - **Fail-closed freezes cannot be resumed**: Fail-closed freezes (`sensor_exited_early`, `broker_socket_died`, isolation failure, outside OS access under `ENFORCE`, processes left after sensor exit, Unix socket attempt, dropped sensor events, unhealthy sensor) return `409 Conflict` on resume attempts and have no Resume action in the Console.
-- **Conditions `A`, `P`, `W` (and evaluation/scale harnesses)**: `incident_response` is disabled in comparison conditions `A`, `P`, and `W` (as well as evaluation/scale harnesses) so baseline runs keep the short `freeze_timeout_s` termination behavior and do not trigger automated ladder escalation during comparison studies.
+- **Conditions `A`, `P`, `W` vs evaluation/scale harnesses**: `incident_response` is disabled in comparison conditions `A`, `P`, and `W`. In condition `C`, `incident_response` remains enabled, and evaluation/scale harnesses turn off only freeze holding (`INCIDENT_HOLD_S=0`) so automated runs do not block for `900` s during `freeze` without disabling incident detection or escalation.
 
 ## Roles
 
@@ -102,7 +103,7 @@ Configured by administrators via `GET`/`PUT /api/governance/incidents/siem`:
 1. **Syslog (`syslog`)**: RFC 5424 over UDP or TCP (RFC 5425 octet-counting framing), facility `local4` (`20`), severity mapped from incident severity (`critical -> 2`, `high -> 3`, `medium -> 4`, `low -> 6`), with the JSON event as the message body.
 2. **Webhook (`webhook`)**: `POST` directly from the control plane to an `https://` URL (`http://` is accepted only for `127.0.0.1` in local tests). Each request includes:
    - `X-AG-Timestamp`: event timestamp
-   - `X-AG-Signature`: `sha256=<hex HMAC-SHA256 of the raw request body>`
+   - `X-AG-Signature`: `sha256=<hex HMAC-SHA256 of "<X-AG-Timestamp>.<raw_body>">` (replay protection requires checking timestamp freshness and deduplicating `event_id`)
 
 The webhook HMAC secret is read from the `INCIDENT_WEBHOOK_SECRET` environment variable or a file path (`secret_path`) whose mode is `0600`. It is never stored in SQLite, logged, or returned by the API.
 

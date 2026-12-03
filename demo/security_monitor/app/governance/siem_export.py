@@ -219,10 +219,44 @@ def format_rfc5425_tcp(frame: bytes) -> bytes:
 
 
 def sign_webhook_body(secret: str, raw_body: bytes, timestamp: str) -> str:
-    """Compute X-AG-Signature header value: sha256=<hex HMAC of raw_body>."""
-    _ = timestamp  # Timestamp is sent in X-AG-Timestamp alongside raw body signature
-    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    """Compute X-AG-Signature header value: sha256=<hex HMAC of timestamp.raw_body>."""
+    signed = timestamp.encode("utf-8") + b"." + raw_body
+    digest = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
+
+
+def verify_webhook_request(
+    secret: str,
+    raw_body: bytes,
+    timestamp: str,
+    signature: str,
+    *,
+    event_id: str | None = None,
+    seen_event_ids: set[str] | None = None,
+    max_skew_s: float = 300.0,
+    now_epoch: float | None = None,
+) -> None:
+    """Verify X-AG-Timestamp freshness, X-AG-Signature over timestamp.raw_body, and optional replay event_id."""
+    if not secret or not signature.startswith("sha256=") or not timestamp:
+        raise ValueError("Missing webhook authentication headers")
+    try:
+        ts_val = float(timestamp)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            ts_val = dt.timestamp()
+        except ValueError as exc:
+            raise ValueError("Invalid webhook timestamp") from exc
+    now_val = float(now_epoch if now_epoch is not None else time.time())
+    if abs(now_val - ts_val) > max_skew_s:
+        raise ValueError(f"Webhook timestamp outside allowed skew ({max_skew_s}s)")
+    expected = sign_webhook_body(secret, raw_body, timestamp)
+    if not hmac.compare_digest(expected, signature.strip()):
+        raise ValueError("Invalid webhook signature")
+    if event_id is not None and seen_event_ids is not None:
+        if event_id in seen_event_ids:
+            raise ValueError(f"Duplicate replay webhook event_id: {event_id}")
+        seen_event_ids.add(event_id)
 
 
 def deliver_syslog(cfg: dict[str, Any], payload: dict[str, Any], *, timeout_s: float = 3.0) -> None:

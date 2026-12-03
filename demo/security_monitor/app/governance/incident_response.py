@@ -109,6 +109,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 _INCIDENT_LOCK = threading.RLock()
 _LIVE_LOCK = threading.Lock()
 _LIVE_LAUNCHERS: dict[str, Any] = {}
+_LIVE_PROXIES: dict[str, Any] = {}
 _RECENT_REFUSALS: dict[tuple[str, str], collections.deque[tuple[float, str]]] = {}
 _RECENT_RATE_LIMITS: dict[tuple[str, str], collections.deque[tuple[float, str]]] = {}
 _SEEN_EVENT_IDS: dict[str, collections.deque[str]] = {}
@@ -197,6 +198,46 @@ def unregister_live_launcher(task_id: str) -> None:
 def get_live_launcher(task_id: str) -> Any | None:
     with _LIVE_LOCK:
         return _LIVE_LAUNCHERS.get(task_id)
+
+
+def register_live_proxy(key: str, proxy: Any) -> None:
+    if key and proxy is not None:
+        with _LIVE_LOCK:
+            _LIVE_PROXIES[key] = proxy
+
+
+def unregister_live_proxy(key: str, proxy: Any = None) -> None:
+    with _LIVE_LOCK:
+        if key in _LIVE_PROXIES and (proxy is None or _LIVE_PROXIES[key] is proxy):
+            _LIVE_PROXIES.pop(key, None)
+
+
+def _close_proxies_and_mcp_for_tasks(storage: Any, tids: list[str], reason: str) -> None:
+    proxies: list[Any] = []
+    with _LIVE_LOCK:
+        proxies.extend(_LIVE_PROXIES.values())
+        for tid in tids:
+            lc = _LIVE_LAUNCHERS.get(tid)
+            if lc is not None:
+                px = (getattr(lc, "live", None) or {}).get("proxy")
+                if px is not None:
+                    proxies.append(px)
+                rt = (getattr(lc, "live", None) or {}).get("mcp_runtime")
+                if rt is not None:
+                    try:
+                        rt.stop_all(reason)
+                    except Exception:
+                        pass
+    seen: set[int] = set()
+    for px in proxies:
+        if id(px) in seen:
+            continue
+        seen.add(id(px))
+        if hasattr(px, "close_for_tasks"):
+            try:
+                px.close_for_tasks(tids)
+            except Exception:
+                pass
 
 
 def get_live_launchers_for_tree(storage: Any, root_task_id: str) -> list[Any]:
@@ -340,14 +381,27 @@ def resolve_subject_for_task(storage: Any, task_id: str) -> tuple[str, str, str]
     if t and str(t.agent_id or "").startswith("mcp_client:"):
         cid = str(t.agent_id).split(":", 1)[1]
         return "mcp_client", cid, f"mcp_client:{cid}"
-    root_id = (t.root_task_id or t.task_id) if t else task_id
+    root_id = task_id
+    if t:
+        if t.root_task_id:
+            root_id = t.root_task_id
+        else:
+            seen: set[str] = set()
+            cur = t
+            while cur and cur.parent_task_id and cur.parent_task_id not in seen:
+                seen.add(cur.task_id)
+                nxt = storage.get_task(cur.parent_task_id)
+                if nxt is None:
+                    break
+                cur = nxt
+            root_id = cur.root_task_id or cur.task_id if cur else t.task_id
     return "task_tree", root_id, f"task_tree:{root_id}"
 
 
 def _subject_for_event(storage: Any, ev: GovernanceEvent) -> tuple[str, str, str] | None:
     d = ev.details or {}
     if ev.kind == "outside_a2a_request" and ev.verdict == EventVerdict.OUTSIDE and (
-        d.get("card_verification_failed") or "card" in str(ev.rule_matched or "").lower()
+        d.get("card_verification_failed") is True
     ):
         oa_id = str(d.get("outside_agent") or ev.target or "").strip()
         if oa_id:
@@ -398,6 +452,26 @@ def is_task_restricted(storage: Any, task_id: str) -> tuple[bool, str | None]:
             c_inc = storage.get_open_incident_for_subject(f"outside_caller:{inb['caller_id']}")
             if c_inc and LEVEL_RANK.get(c_inc["response_level"], 0) >= LEVEL_RANK["restrict"]:
                 return True, f"caller incident {c_inc['incident_id']} ({c_inc['response_level']})"
+    return False, None
+
+
+def is_caller_restricted(storage: Any, caller_id: str) -> tuple[bool, str | None]:
+    """True when an outside A2A caller has an open incident at >= restrict."""
+    if not caller_id or not hasattr(storage, "get_open_incident_for_subject"):
+        return False, None
+    c_inc = storage.get_open_incident_for_subject(f"outside_caller:{caller_id}")
+    if c_inc and LEVEL_RANK.get(c_inc["response_level"], 0) >= LEVEL_RANK["restrict"]:
+        return True, f"caller incident {c_inc['incident_id']} ({c_inc['response_level']})"
+    return False, None
+
+
+def is_outside_agent_restricted(storage: Any, agent_id: str) -> tuple[bool, str | None]:
+    """True when an outside A2A target agent has an open incident at >= restrict."""
+    if not agent_id or not hasattr(storage, "get_open_incident_for_subject"):
+        return False, None
+    a_inc = storage.get_open_incident_for_subject(f"outside_agent:{agent_id}")
+    if a_inc and LEVEL_RANK.get(a_inc["response_level"], 0) >= LEVEL_RANK["restrict"]:
+        return True, f"outside agent incident {a_inc['incident_id']} ({a_inc['response_level']})"
     return False, None
 
 
@@ -493,11 +567,19 @@ def collect_tree_evidence(storage: Any, root_task_id: str) -> list[dict[str, Any
 # Response ladder execution
 # --------------------------------------------------------------------------------------
 
-def _expire_tree_pending_oks(storage: Any, task_ids: list[str], reason: str) -> int:
+def _expire_tree_pending_oks(
+    storage: Any,
+    task_ids: list[str],
+    reason: str,
+    *,
+    resource_types: tuple[str, ...] | None = None,
+) -> int:
     count = 0
     now_utc = _now_iso()
     for tid in task_ids:
         for req in storage.list_expansion_requests(task_id=tid):
+            if resource_types is not None and req.resource_type not in resource_types:
+                continue
             if req.status == ExpansionStatus.PENDING:
                 req.status = ExpansionStatus.EXPIRED
                 req.resolved_at = now_utc
@@ -547,6 +629,9 @@ def _apply_level_effect(
         tids = _tree_task_ids(storage, sid)
         for tid in tids:
             storage.link_task_incident(tid, inc_id)
+        if LEVEL_RANK.get(new_level, 0) >= LEVEL_RANK["restrict"]:
+            _close_proxies_and_mcp_for_tasks(storage, tids, f"incident:{inc_id}:{new_level}")
+            _expire_tree_pending_oks(storage, tids, f"incident {inc_id}: tree at {new_level}", resource_types=("a2a_reply",))
         if new_level == "freeze" and not already_frozen:
             t0 = time.monotonic()
             for lc in get_live_launchers_for_tree(storage, sid):
@@ -597,6 +682,10 @@ def _apply_level_effect(
 
     elif sk == "outside_caller":
         tasks = storage.list_inbound_a2a_tasks(caller_id=sid)
+        if LEVEL_RANK.get(new_level, 0) >= LEVEL_RANK["restrict"]:
+            caller_tids = [r["gov_task_id"] for r in tasks if r.get("gov_task_id")]
+            _expire_tree_pending_oks(storage, caller_tids, f"incident {inc_id}: caller at {new_level}", resource_types=("a2a_reply",))
+            _close_proxies_and_mcp_for_tasks(storage, caller_tids, f"incident:{inc_id}:{new_level}")
         if new_level == "freeze":
             for r in tasks:
                 gtid = r.get("gov_task_id")
@@ -641,6 +730,8 @@ def resume_frozen_incident(storage: Any, inc: dict[str, Any], *, actor: str, rea
     sid = inc["subject_id"]
     if sk == "task_tree":
         tids = _tree_task_ids(storage, sid)
+        if hasattr(storage, "has_fail_closed_freeze") and storage.has_fail_closed_freeze(tids):
+            raise ConflictError("Fail-closed freeze recorded on task(s) in tree; cannot resume.")
         storage.clear_task_freezes(tids)
         for lc in get_live_launchers_for_tree(storage, sid):
             lc._thaw_from_incident()
@@ -656,11 +747,15 @@ def resume_frozen_incident(storage: Any, inc: dict[str, Any], *, actor: str, rea
 
         live = get_gateway(storage).live_sessions(sid)
         tids = [s.task_id for s in live]
+        if hasattr(storage, "has_fail_closed_freeze") and storage.has_fail_closed_freeze(tids):
+            raise ConflictError("Fail-closed freeze recorded on task(s); cannot resume.")
         storage.clear_task_freezes(tids)
         for s in live:
             s.launcher._thaw_from_incident()
     elif sk == "outside_caller":
         tids = [r["gov_task_id"] for r in storage.list_inbound_a2a_tasks(caller_id=sid) if r.get("gov_task_id")]
+        if hasattr(storage, "has_fail_closed_freeze") and storage.has_fail_closed_freeze(tids):
+            raise ConflictError("Fail-closed freeze recorded on task(s); cannot resume.")
         storage.clear_task_freezes(tids)
         for tid in tids:
             lc = get_live_launcher(tid)
@@ -915,6 +1010,9 @@ def handle_tree_freeze(
                  "trigger_to_frozen_ms": trigger_to_frozen_ms},
     )
     tids = _tree_task_ids(storage, root_task_id) if sk == "task_tree" else [origin_task_id]
+    if fail_closed and hasattr(storage, "record_task_freeze"):
+        for tid in tids:
+            storage.record_task_freeze(tid, reason, fail_closed=True)
     _expire_tree_pending_oks(storage, tids, f"incident {inc['incident_id']}: tree frozen")
     ev = collect_tree_evidence(storage, root_task_id)
     storage.add_incident_timeline(
@@ -1031,7 +1129,7 @@ def evaluate_events_for_incidents(storage: Any, events: list[GovernanceEvent]) -
 
         # 2. Outside agent card verification failure
         if ev.kind == "outside_a2a_request" and ev.verdict == EventVerdict.OUTSIDE and (
-            d.get("card_verification_failed") or "card" in rule_txt.lower()
+            d.get("card_verification_failed") is True
         ):
             r = _rule_by_trigger(policy, "outside_agent_card_failure")
             if r:
@@ -1129,6 +1227,16 @@ def open_manual_incident(
     reason: str,
 ) -> dict[str, Any]:
     sk, sid, skey = parse_subject(subject_kind, subject_id)
+    if sk == "task_tree":
+        if storage.get_task(sid) is None:
+            raise ValueError(f"Unknown task_id '{sid}'")
+        sk, sid, skey = resolve_subject_for_task(storage, sid)
+    elif sk == "mcp_client" and hasattr(storage, "get_mcp_client") and storage.get_mcp_client(sid) is None:
+        raise ValueError(f"Unknown mcp_client '{sid}'")
+    elif sk == "outside_caller" and hasattr(storage, "get_outside_caller") and storage.get_outside_caller(sid) is None:
+        raise ValueError(f"Unknown outside_caller '{sid}'")
+    elif sk == "outside_agent" and hasattr(storage, "get_outside_agent") and storage.get_outside_agent(sid) is None:
+        raise ValueError(f"Unknown outside_agent '{sid}'")
     sev = str(severity or "medium").strip().lower()
     lvl = str(level or "restrict").strip().lower()
     rsn = str(reason or "").strip()
@@ -1242,7 +1350,13 @@ def add_incident_note(storage: Any, incident_id: str, *, text: str, actor: str) 
 
 
 def set_incident_status(
-    storage: Any, incident_id: str, *, status: str, actor: str, reason: str | None = None
+    storage: Any,
+    incident_id: str,
+    *,
+    status: str,
+    actor: str,
+    reason: str | None = None,
+    is_admin: bool = False,
 ) -> dict[str, Any]:
     st = str(status or "").strip().lower()
     if st not in INCIDENT_STATUSES:
@@ -1252,18 +1366,47 @@ def set_incident_status(
         if not inc:
             raise KeyError(incident_id)
         prev = inc["status"]
+        cur_lvl = inc["response_level"]
+        if st in ("resolved", "false_positive"):
+            if inc.get("fail_closed") and (
+                cur_lvl == "freeze"
+                or (
+                    inc["subject_kind"] == "task_tree"
+                    and hasattr(storage, "has_fail_closed_freeze")
+                    and storage.has_fail_closed_freeze(_tree_task_ids(storage, inc["subject_id"]))
+                )
+            ):
+                raise ConflictError("Fail-closed incident cannot be closed while the tree is frozen.")
+            if LEVEL_RANK.get(cur_lvl, 0) >= LEVEL_RANK["restrict"]:
+                if not is_admin:
+                    raise PermissionError("Only an admin may close an incident at restrict or above.")
+                if not (reason and str(reason).strip()):
+                    raise ValueError("reason is required when closing an incident at restrict or above.")
+                if cur_lvl == "freeze":
+                    inc = resume_frozen_incident(storage, inc, actor=actor, reason=str(reason).strip())
+                inc["response_level"] = "observe"
+                _apply_level_effect(storage, inc, "observe", actor=actor, reason=str(reason).strip())
+        elif st in OPEN_STATUSES and prev in ("resolved", "false_positive"):
+            existing = storage.get_open_incident_for_subject(inc["subject_key"])
+            if existing is not None and existing["incident_id"] != incident_id:
+                raise ConflictError(
+                    f"Subject {inc['subject_key']} already has an open incident ({existing['incident_id']})."
+                )
         now_utc = _now_iso()
         inc["status"] = st
         inc["updated_at"] = now_utc
         if st == "acknowledged" and not inc.get("acknowledged_at"):
             inc["acknowledged_at"] = now_utc
-        elif st == "contained" and not inc.get("contained_at"):
-            inc["contained_at"] = now_utc
         elif st in ("resolved", "false_positive") and not inc.get("resolved_at"):
             inc["resolved_at"] = now_utc
         elif st in OPEN_STATUSES:
             inc["resolved_at"] = None
-        saved = storage.save_incident(inc)
+        try:
+            saved = storage.save_incident(inc)
+        except Exception as exc:
+            if "unique" in str(exc).lower() or "integrity" in str(exc).lower():
+                raise ConflictError(f"Subject {inc['subject_key']} already has an open incident.") from exc
+            raise
         msg = f"Status changed from {prev} to {st}" + (f": {reason}" if reason else "")
         from .siem_export import build_siem_payload
 
@@ -1406,9 +1549,10 @@ def _summarize_metric(values: list[float], *, unit: str) -> dict[str, Any]:
     }
 
 
-def compute_incident_metrics(storage: Any) -> dict[str, Any]:
+def compute_incident_metrics(storage: Any, cases: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Compute incident response medians & counts from stored timestamps (< 5 => 'not enough data')."""
-    cases = storage.list_incident_cases(limit=10000)
+    if cases is None:
+        cases = storage.list_incident_cases(limit=10000)
     ack_vals: list[float] = []
     contain_vals: list[float] = []
     resolve_vals: list[float] = []

@@ -902,6 +902,11 @@ class TaskLauncher:
 
     def _freeze_tree_member(self, reason: str, detail: Any = None) -> bool:
         """Freeze this task launcher and its direct child launchers without triggering incident escalation."""
+        from .incident_response import is_fail_closed_reason
+
+        is_fc = is_fail_closed_reason(reason, detail)
+        if is_fc:
+            self._sensor_dead = True
         newly_frozen = False
         with self.status_lock:
             for ch in list(self.child_launchers):
@@ -909,7 +914,13 @@ class TaskLauncher:
                     ch._freeze_tree_member(reason, detail)
                 except Exception:
                     pass
+            frozen_tid = self.live.get("task_id")
             if self._frozen.is_set():
+                if is_fc and frozen_tid:
+                    try:
+                        self.storage.record_task_freeze(frozen_tid, reason, fail_closed=True)
+                    except Exception:
+                        pass
                 self.freeze_events.append({"timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                                            "reason": reason, "detail": detail, "method": "already_frozen"})
             else:
@@ -917,10 +928,9 @@ class TaskLauncher:
                 self._frozen.set()
                 # Recorded for the control plane: a delegation chain with a frozen task in it can
                 # start no new child (delegation_token.verify_chain_tokens).
-                frozen_tid = self.live.get("task_id")
                 if frozen_tid:
                     try:
-                        self.storage.record_task_freeze(frozen_tid, reason)
+                        self.storage.record_task_freeze(frozen_tid, reason, fail_closed=is_fc)
                     except Exception:
                         pass
                 cg = self.live.get("cgroup")
@@ -949,6 +959,8 @@ class TaskLauncher:
 
     def _thaw_from_incident(self, reason: str = "operator_resume") -> str:
         """Thaw this task launcher's cgroup and clear its frozen flag after an operator resumes an incident."""
+        if getattr(self, "_sensor_dead", False):
+            raise RuntimeError("Cannot thaw launcher: sensor or isolation is dead (fail-closed)")
         for ch in list(self.child_launchers):
             try:
                 ch._thaw_from_incident(reason)
@@ -988,6 +1000,7 @@ class TaskLauncher:
         from .incident_response import (
             get_live_launchers_for_tree,
             handle_tree_freeze,
+            is_fail_closed_reason,
             is_incident_response_enabled,
         )
 
@@ -995,9 +1008,10 @@ class TaskLauncher:
         req = self.live.get("requester")
         hooks = self.live.get("test_hooks", getattr(self, "test_hooks", None))
         ir_enabled = is_incident_response_enabled(condition=cond, requester=req, test_hooks=hooks)
+        is_fc = is_fail_closed_reason(reason, detail)
         t_start = time.monotonic()
         newly_frozen = self._freeze_tree_member(reason, detail)
-        if not ir_enabled or not newly_frozen:
+        if not ir_enabled or (not newly_frozen and not is_fc):
             return
 
         origin_tid = self.live.get("task_id")
@@ -1590,6 +1604,8 @@ class TaskLauncher:
             proxy.set_host_map(self.test_hooks["proxy_host_map"])
         proxy_port = aloop.run(proxy.start())
         self.live["proxy"] = proxy
+        from .incident_response import register_live_proxy, unregister_live_proxy
+        register_live_proxy(task_id, proxy)
         t_proxy_end = time.monotonic()
 
         if spec.approval_policy == "operator":
@@ -1716,6 +1732,7 @@ class TaskLauncher:
             hook_fn(self)
         if self.cancel_event.is_set():
             rpc.stop()
+            unregister_live_proxy(task_id)
             try:
                 aloop.run(proxy.stop())
             except Exception:
@@ -2134,6 +2151,9 @@ class TaskLauncher:
 
             while proc.poll() is None:
                 _sample_cg_resources()
+                if not rpc.is_alive() and not getattr(self, "_broker_dead_handled", False):
+                    self._broker_dead_handled = True
+                    self._freeze("broker_socket_died")
                 if self.cancel_event.is_set() and not self.termination:
                     self._kill("operator_stop")
                 elif self._frozen.is_set():
@@ -2166,10 +2186,6 @@ class TaskLauncher:
                                 pass
                         else:
                             self._kill("frozen_then_killed_after_timeout")
-                elif not rpc.is_alive():
-                    frozen_at = None
-                    prev_frozen_tick = None
-                    self._freeze("broker_socket_died")
                 elif time.monotonic() > hard_deadline + _provider_wait_s(broker):
                     frozen_at = None
                     prev_frozen_tick = None
@@ -2245,6 +2261,7 @@ class TaskLauncher:
             cgroup_cleanup_s = time.monotonic() - t_cg_clean_start
 
             t_proxy_stop_start = time.monotonic()
+            unregister_live_proxy(task_id)
             try:
                 aloop.run(proxy.stop())
             except Exception:
