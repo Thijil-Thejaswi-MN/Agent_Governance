@@ -63,7 +63,7 @@ def test_webhook_hmac_delivery_and_wrong_secret_rejected(tmp_path: Path, monkeyp
             summary="Blocked exfil",
             event_id="evt_wh_1",
         )
-        set_incident_status(storage, inc["incident_id"], status="resolved", actor="admin", reason="handled")
+        set_incident_status(storage, inc["incident_id"], status="resolved", actor="admin", reason="handled", is_admin=True)
 
         sender = SiemSender(storage)
         attempted = sender.deliver_once()

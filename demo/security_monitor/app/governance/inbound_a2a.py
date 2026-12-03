@@ -571,12 +571,24 @@ def sync_inbound_task_state(
     if not gov_task_id:
         return orig
 
+    from .incident_response import is_caller_restricted, is_task_restricted
+
+    caller_restricted = is_caller_restricted(storage, rec["caller_id"])[0]
+    task_restricted = is_task_restricted(storage, gov_task_id)[0]
+
     # Handle held-reply release / deny transitions first
     held_req_id = rec.get("held_request_id")
     if held_req_id:
         req = storage.get_expansion_request(held_req_id)
         if req is not None:
             if req.status == ExpansionStatus.APPROVED:
+                if caller_restricted or task_restricted:
+                    rec["held_reply_text"] = None
+                    rec["reply_text"] = None
+                    rec["reply_release_state"] = "denied"
+                    rec["state"] = "TASK_STATE_FAILED"
+                    rec["status_message"] = "Reply blocked: caller or task is restricted."
+                    return _save_if_changed(storage, orig, rec)
                 released_text = rec.get("held_reply_text") or rec.get("reply_text") or ""
                 rec["reply_text"] = released_text
                 rec["held_reply_text"] = None
@@ -683,6 +695,13 @@ def sync_inbound_task_state(
     elif gov_task.status == TaskLifecycle.COMPLETED:
         if final_response is None and rec.get("reply_text") is None and rec.get("held_reply_text") is None:
             return orig
+        if caller_restricted or task_restricted:
+            rec["held_reply_text"] = None
+            rec["reply_text"] = None
+            rec["reply_release_state"] = "denied"
+            rec["state"] = "TASK_STATE_FAILED"
+            rec["status_message"] = "Reply blocked: caller or task is restricted."
+            return _save_if_changed(storage, orig, rec)
         candidate_reply = final_response if final_response is not None else (rec.get("reply_text") or "")
         from .conditions import get_condition_switches
 

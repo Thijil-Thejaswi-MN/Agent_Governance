@@ -1180,6 +1180,11 @@ def execute_outside_a2a_call(
                 st_val = t_cur.status.value if hasattr(t_cur.status, "value") else str(t_cur.status)
                 if st_val in ("FROZEN", "TERMINATED", "FAILED", "EXPIRED"):
                     return f"task is {st_val.lower()}"
+            from .incident_response import is_outside_agent_restricted, is_task_restricted
+            if is_task_restricted(storage, caller_task_id)[0]:
+                return "task restricted"
+            if is_outside_agent_restricted(storage, target_agent)[0]:
+                return "outside agent restricted"
             return None
 
         async def _drive_rpc() -> tuple[str | None, str]:

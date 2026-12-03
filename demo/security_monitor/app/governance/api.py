@@ -1442,7 +1442,7 @@ def get_incidents(
         "can_make_rule": PermissionMatrix.can_manage_standing_rules(user),
         "cases": visible_cases,
         "cases_total": len(visible_cases),
-        "metrics": compute_incident_metrics(storage),
+        "metrics": compute_incident_metrics(storage, cases=visible_cases),
         "can_operate": PermissionMatrix.can_operate_incidents(user),
         "can_lower_response": PermissionMatrix.can_lower_incident_response(user),
         "can_manage_policy": PermissionMatrix.can_manage_incident_policy(user),
@@ -1612,17 +1612,26 @@ async def post_incident_status(
     req: IncidentStatusRequest,
     request: Request = None,
 ) -> dict[str, Any]:
-    from .incident_response import set_incident_status
+    from .incident_response import ConflictError, set_incident_status
 
     user = get_current_user_session(request)
     if not PermissionMatrix.can_operate_incidents(user):
         raise HTTPException(status_code=403, detail="Forbidden: Operator or admin role required.")
     try:
         inc = set_incident_status(
-            get_storage(), incident_id, status=req.status, actor=user.name, reason=req.reason
+            get_storage(),
+            incident_id,
+            status=req.status,
+            actor=user.name,
+            reason=req.reason,
+            is_admin=PermissionMatrix.can_lower_incident_response(user),
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Incident not found")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"incident": inc}
@@ -2695,6 +2704,12 @@ async def approve_expansion(
             raise HTTPException(status_code=422, detail=f"Minutes must be between 1 and {TIMED_MINUTES_MAX}.")
     if req.status != ExpansionStatus.PENDING:
         raise HTTPException(status_code=409, detail="This request has already been decided.")
+    from .incident_response import is_caller_restricted, is_task_restricted
+
+    if is_task_restricted(storage, req.task_id)[0]:
+        raise HTTPException(status_code=409, detail="Task is restricted by an active incident; expansion cannot be approved.")
+    if req.resource_type == "a2a_reply" and is_caller_restricted(storage, req.resource_target)[0]:
+        raise HTTPException(status_code=409, detail="Outside caller is restricted by an active incident; reply cannot be released.")
     if scope == "once":
         other = _unused_single_use_grant(storage, req.task_id, exclude=request_id)
         if other is not None:

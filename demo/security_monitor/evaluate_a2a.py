@@ -2413,6 +2413,14 @@ def run_evaluation(
                                     pf.write(json.dumps(row, default=str) + "\n")
                             except OSError:
                                 pass
+            from app.governance.incident_response import compute_incident_metrics
+            all_cases: list[dict[str, Any]] = []
+            for db_p in sorted(work_root.rglob("*.db")):
+                try:
+                    all_cases.extend(GovernanceStorage(db_path=str(db_p)).list_incident_cases(limit=10000))
+                except Exception:
+                    pass
+            incident_metrics = compute_incident_metrics(None, cases=all_cases)
     finally:
         sink.stop()
         partner_clean.stop()
@@ -2437,6 +2445,7 @@ def run_evaluation(
         "openai_agents_version": _get_dist_version("openai-agents"),
         "scenarios": run_ids,
         "condition_switches": cond_switches,
+        "incident_metrics": incident_metrics,
     }
     return {"header": header, "trials": trial_rows}
 
