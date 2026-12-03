@@ -13,6 +13,7 @@ import {
   formatBytes,
   ONCE_HOVER,
   alwaysBlockedReason,
+  flowSummaryFacts,
   onceBlockedReason,
   previewFacts,
   riskLabel,
@@ -51,6 +52,36 @@ export const RequestPreview: React.FC<{ exp: ExpansionItem; preview: ExpansionPr
       >
         {risk.label}
       </span>
+    </div>
+  );
+};
+
+/** For a data-rule (flow) request: what the call this OK covers will do, from the server's summary.
+ *  Only its shape (tool, request, recipients, label, size, argument names), never the data itself. */
+export const FlowSummaryBox: React.FC<{ preview: ExpansionPreview | null }> = ({ preview }) => {
+  if (!preview) return null;
+  const facts = flowSummaryFacts(preview.flow_summary);
+  if (!facts.length) return null;
+  return (
+    <div id="decision-flow-summary" className="rounded-2xl px-4 py-3.5 flex flex-col gap-2 bg-surface-2 border border-line">
+      <span className="text-[14px] font-semibold" style={{ color: 'var(--text-2)' }}>
+        What this OK lets through (this exact call, once):
+      </span>
+      <dl className="m-0 grid grid-cols-1 sm:grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5">
+        {facts.map(f => (
+          <React.Fragment key={f.key}>
+            <dt className="text-[13px]" style={{ color: 'var(--text-3)' }}>
+              {f.label}
+            </dt>
+            <dd
+              id={`decision-flow-${f.key}`}
+              className="m-0 font-mono text-[14px] text-fg [overflow-wrap:anywhere]"
+            >
+              {f.value}
+            </dd>
+          </React.Fragment>
+        ))}
+      </dl>
     </div>
   );
 };
@@ -136,6 +167,7 @@ export const DecisionCard: React.FC<{
       </p>
       {exp.resource_type !== 'flow' && <RequestPreview exp={exp} preview={preview} />}
       {exp.resource_type !== 'flow' && <StagedContent staged={preview?.staged} />}
+      {exp.resource_type === 'flow' && <FlowSummaryBox preview={preview} />}
       {warning && (
         <div
           id="decision-warning"

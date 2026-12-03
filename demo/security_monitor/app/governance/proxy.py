@@ -380,7 +380,7 @@ class EgressProxyServer:
             pid=None,
             kind="network_egress",
             target=target,
-            details=details or {},
+            details={**({"layer": "proxy"} if prevented else {}), **(details or {})},
             verdict=verdict,
             risk_tier=risk_tier,
             action_taken=TaskAction.BLOCK_ACTION,

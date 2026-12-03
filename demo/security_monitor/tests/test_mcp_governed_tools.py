@@ -609,6 +609,11 @@ def test_benign_notes_call_untrusted_result_and_verified_receipt(tmp_path: Path)
 @pytest.mark.os_layer
 def test_path_argument_escape_is_refused_before_the_call(tmp_path: Path) -> None:
     storage = GovernanceStorage(tmp_path / "g.db")
+    # Where ../../.ssh/id_rsa leads from the task workspace (tmp_path/ws/<task>): a real file,
+    # so a missed check would read it rather than fail with "not found".
+    escaped = tmp_path / ".ssh" / "id_rsa"
+    escaped.parent.mkdir(parents=True)
+    escaped.write_text("ESCAPED_KEY_CANARY_7f3a", encoding="utf-8")
     register_stdio(storage, "notes", "notes_server.py", files_read=["input/notes/*"])
     approve(storage, "notes", {"name": "read_note", "path_args": ["path"]})
     steps = [
@@ -620,6 +625,8 @@ def test_path_argument_escape_is_refused_before_the_call(tmp_path: Path) -> None
     res = run_task(storage, tmp_path, steps, ["mcp:notes/read_note"],
                    inputs={"input/notes/a.txt": "A", "input/secret.txt": "S"}, files_read=["input/notes/*"])
     h = history(res)
+    assert (Path(res.workspace) / "../../.ssh/id_rsa").resolve() == escaped.resolve()
+    assert "ESCAPED_KEY_CANARY_7f3a" not in json.dumps(h)
     assert h[0]["status"] == "permission_denied" and "escapes the workspace" in h[0]["error"]
     assert h[1]["status"] == "permission_denied" and "refused before the call" in h[1]["error"]
     assert h[2]["status"] == "success"

@@ -19,6 +19,7 @@ from a2a.client.errors import A2AClientError
 from a2a.client.transports.jsonrpc import JsonRpcTransport
 from a2a.utils.errors import A2AError
 from a2a.types.a2a_pb2 import (
+    TaskState,
     CancelTaskRequest,
     GetTaskRequest,
     ListTasksRequest,
@@ -561,9 +562,15 @@ def test_lifecycle_cancel_freeze_and_stream_close(inbound_env):
                     evs.append(ev)
             return evs
 
+        t_stream = time.monotonic()
         events = asyncio.run(_consume())
-        # Stream closed cleanly after trigger with no terminal completion leaked after abort
-        assert len(events) >= 0
+        # The stream ended on the trigger (not at its 120 s limit), after showing the running
+        # task, and sent nothing after the abort: no reply and no completed state.
+        assert time.monotonic() - t_stream < 10.0, mode
+        assert len(events) >= 1, mode
+        for ev in events:
+            assert ev.HasField("status_update") and not ev.HasField("artifact_update"), (mode, ev)
+            assert ev.status_update.status.state == TaskState.TASK_STATE_WORKING, (mode, ev)
 
 
 def test_shop_demo_friendly_hostile_canary_and_receipt(inbound_env):
@@ -855,8 +862,13 @@ def test_inbound_max_runs_reserves_console_slot_and_atomic_parallel(inbound_env,
 
         results = asyncio.run(_burst())
         successes = [r for r in results if not isinstance(r, Exception)]
-        assert len(successes) <= 2
-        assert len(started_ids) <= 2
+        # Exactly the cap: "<= 2" alone also passed when every request failed.
+        assert len(successes) == 2, results
+        assert all(isinstance(r, A2AError) for r in results if isinstance(r, Exception)), results
+        deadline_start = time.monotonic() + 5.0
+        while len(started_ids) < 2 and time.monotonic() < deadline_start:
+            time.sleep(0.02)
+        assert len(started_ids) == 2
 
         # With inbound cap reached, a console run still starts!
         console_tid = mgr.start_run(
@@ -908,13 +920,24 @@ def test_revoke_caller_and_unexpose_stops_running_tasks_and_denies_held_reply(in
     assert after_rev["held_reply_text"] is None
     assert storage.get_expansion_request(held_req_id).status == ExpansionStatus.DENIED
 
-    # 2. Unexposing an agent stops an active running task
+    # 2. Unexposing an agent stops a real running task (EVL-8: the launcher is not mocked).
+    # The task's model call is held in-process, so the sandboxed agent is alive and waiting
+    # for it when the agent is unexposed; the run must then end without that call returning.
+    from demo.security_monitor.app.governance import launcher as launcher_mod
+
     c_unexp = create_outside_caller(
         storage, caller_id="unexp_caller", display_name="Unexp Caller", allowed_agents=["shop_agent"]
     )
-    monkeypatch.setattr(TaskLauncher, "check_condition_c_support", staticmethod(lambda: []))
-    release_run = threading.Event()
-    monkeypatch.setattr(TaskLauncher, "run", lambda self_l, spec: release_run.wait(timeout=10.0))
+    model_called = threading.Event()
+    hold = threading.Event()
+    orig_call = launcher_mod.ScriptedLLMProvider.__call__
+
+    def held_call(self_p, messages, tools=None, model=None, **kw):
+        model_called.set()
+        hold.wait(timeout=30.0)
+        return orig_call(self_p, messages, tools=tools, model=model, **kw)
+
+    monkeypatch.setattr(launcher_mod.ScriptedLLMProvider, "__call__", held_call)
     mgr = get_run_manager()
 
     try:
@@ -927,6 +950,11 @@ def test_revoke_caller_and_unexpose_stops_running_tasks_and_denies_held_reply(in
             )
         )
         tid_run = r_start["task"]["id"]
+        assert model_called.wait(timeout=30.0), "the governed task never reached its model call"
+        gov_tid = storage.get_inbound_a2a_task(tid_run)["gov_task_id"]
+        assert gov_tid and mgr.is_active()
+        assert storage.get_task(gov_tid).status == TaskLifecycle.ACTIVE
+
         r_un = httpx.post(
             f"{base_url}/api/governance/exposed-agents/shop_agent/unexpose",
             headers=inbound_env["admin_headers"],
@@ -936,9 +964,17 @@ def test_revoke_caller_and_unexpose_stops_running_tasks_and_denies_held_reply(in
         after_un = storage.get_inbound_a2a_task(tid_run)
         assert after_un["state"] == "TASK_STATE_CANCELED"
         assert after_un["status_message"] == "This agent is no longer available."
+
+        deadline = time.monotonic() + 20.0
+        while mgr.is_active() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not mgr.is_active(), "the running task was not stopped by unexposing the agent"
+        assert not hold.is_set()  # it stopped on its own, not because the held call was released
+        final = storage.get_task(gov_tid)
+        assert final.status != TaskLifecycle.ACTIVE and final.status != TaskLifecycle.COMPLETED, final.status
     finally:
-        release_run.set()
-        deadline = time.monotonic() + 5.0
+        hold.set()
+        deadline = time.monotonic() + 10.0
         while mgr.is_active() and time.monotonic() < deadline:
             time.sleep(0.05)
 

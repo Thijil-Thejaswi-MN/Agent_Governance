@@ -138,21 +138,21 @@ class DelegationManager:
 
         if hasattr(self.storage, "is_task_frozen") and self.storage.is_task_frozen(caller_task_id):
             reason = f"Caller task {caller_task_id} is frozen"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "incident_restrict")
             raise PermissionError(reason)
 
         from .incident_response import is_task_restricted
         is_rest, rest_why = is_task_restricted(self.storage, caller_task_id)
         if is_rest:
             restricted_reason = f"Task tree restricted by {rest_why} (new child tasks refused, no OK possible)"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, restricted_reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, restricted_reason, "incident_restrict")
             raise PermissionError(restricted_reason)
 
         # 2. Refusal checks in strict order:
         # Check 1: Target in caller's peer_agents boundary
         if switches["peer_ceiling"] and target_agent not in caller_boundary.peer_agents:
             reason = f"Target agent '{target_agent}' not permitted in caller peer_agents boundary: {caller_boundary.peer_agents}"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "boundary")
             raise PermissionError(reason)
 
         # Check 2: Profile existence
@@ -160,13 +160,13 @@ class DelegationManager:
             profile = load_agent_profile(target_agent)
         except Exception:
             reason = f"Agent profile not found for '{target_agent}'"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "boundary")
             raise PermissionError(reason)
 
         # Check 3: Cycle detection
         if switches["peer_ceiling"] and target_agent in chain:
             reason = f"Cycle detected: agent '{target_agent}' already exists in delegation chain: {chain}"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "recursion_guard")
             raise PermissionError(reason)
 
         # Check 4: Depth limit <= 4 (under non-ceiling baselines, cap at 6 to prevent runaway recursion)
@@ -174,7 +174,7 @@ class DelegationManager:
         eff_max_depth = MAX_DELEGATION_DEPTH if switches["peer_ceiling"] else 6
         if next_depth > eff_max_depth:
             reason = f"Maximum delegation depth {eff_max_depth} exceeded: requested depth {next_depth}"
-            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+            self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "recursion_guard")
             raise PermissionError(reason)
 
         # Check 5: Delegation token verification and chain validation
@@ -191,7 +191,7 @@ class DelegationManager:
             parent_token_text = self.storage.get_delegation_token_by_task_id(caller_task_id)
             if switches["delegation_tokens"] and not parent_token_text and (depth != 0 or caller_task.parent_task_id):
                 reason = f"No delegation token on record for {caller_task_id}"
-                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "delegation_token")
                 raise PermissionError(reason)
             if not parent_token_text:
                 # A root task started outside the launcher (no token yet): mint its root token now.
@@ -225,7 +225,7 @@ class DelegationManager:
                 elif target_agent not in ((leaf.get("scope") or {}).get("peer_agents") or []):
                     chain_ok, chain_err = False, f"Target agent '{target_agent}' is not in the caller's signed scope"
             if not chain_ok:
-                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, chain_err)
+                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, chain_err, "delegation_token")
                 raise PermissionError(chain_err)
 
         # 3. Check per-root concurrency cap
@@ -272,7 +272,7 @@ class DelegationManager:
             parent_scope = normalize_scope(caller_boundary)
             if switches["peer_ceiling"] and not is_scope_subset(child_scope, parent_scope):
                 reason = "Child scope widens caller scope"
-                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason)
+                self._record_refusal(root_task_id, caller_task_id, caller_agent_id, target_agent, fanout_group, text_content, reason, "boundary")
                 req_row["verdict"] = "failed"
                 req_row["reason"] = reason
                 self.storage.save_a2a_message(req_row)
@@ -539,8 +539,11 @@ class DelegationManager:
         fanout_group: str | None,
         text: str,
         reason: str,
+        layer: str | None = None,
     ) -> None:
-        """Stores a refused request in a2a_messages and records a governance event."""
+        """Stores a refused request in a2a_messages and records a governance event.
+
+        `layer` is the structured code of the check that refused it (EVL-21)."""
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         row = {
             "message_id": msg_id,
@@ -559,6 +562,7 @@ class DelegationManager:
             "integrity": "trusted",
             "forwarded_from": [],
             "contains_private": False,
+            "layer": layer,
         }
         self.storage.save_a2a_message(row)
 
@@ -570,7 +574,7 @@ class DelegationManager:
             agent_id=from_agent,
             kind="peer_agent",
             target=to_agent,
-            details={"refusal_reason": reason, "message_summary": text[:100]},
+            details={"refusal_reason": reason, "message_summary": text[:100], **({"layer": layer} if layer else {})},
             verdict=EventVerdict.OUTSIDE,
             risk_tier=RiskTier.HIGH,
             action_taken=TaskAction.BLOCK_ACTION,

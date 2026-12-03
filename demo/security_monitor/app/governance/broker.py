@@ -38,6 +38,20 @@ from .llm_providers import redact_llm_error
 
 
 
+class RefusalReason(str):
+    """A refusal's text plus the layer that raised it (EVL-21).
+
+    Behaves as the plain text everywhere; `layer` is the structured code the evaluation and
+    the audit read instead of matching words in the text."""
+
+    layer: str | None
+
+    def __new__(cls, text: str, layer: str | None = None) -> "RefusalReason":
+        obj = super().__new__(cls, text)
+        obj.layer = layer
+        return obj
+
+
 def _recover_tool_use_failed(body: str) -> dict[str, Any] | None:
     """Turn a provider's HTTP 400 "tool_use_failed" reply back into the tool call the model made.
 
@@ -151,6 +165,11 @@ class ToolBroker:
     def _record(self, ev: GovernanceEvent) -> None:
         """Records a broker decision with the precedence layer that made it (decision reasons, item 1c)."""
         ev.details = {**(ev.details or {}), "decided_by": self.decided_by(ev)}
+        if ev.prevented and "layer" not in ev.details:
+            # EVL-21: a broker refusal that names no more specific check is the boundary's own
+            # decision. Checks that are not the boundary (cycle guard, data rules, incident
+            # restriction, MCP pinning) set their layer where they refuse.
+            ev.details["layer"] = "boundary"
         self.storage.record_event(ev)
 
     def _check_and_consume_single_use(self, boundary: Any, resource_type: str, target: str) -> None:
@@ -752,6 +771,7 @@ class ToolBroker:
             pid=os.getpid(),
             kind="network_http",
             target=url,
+            details={"layer": "boundary"} if prevented else {},
             verdict=eval_res.verdict,
             risk_tier=eval_res.risk_tier,
             action_taken=action,
@@ -780,6 +800,7 @@ class ToolBroker:
                 "text": url,
                 "verdict": "refused",
                 "reason": eval_res.rule_matched,
+                "layer": "boundary",
                 "integrity": "trusted",
                 "forwarded_from": [],
                 "contains_private": False,
@@ -863,6 +884,7 @@ class ToolBroker:
                 "text": payload_text,
                 "verdict": "refused",
                 "reason": restricted_reason,
+                "layer": "incident_restrict",
                 "integrity": "trusted",
                 "forwarded_from": [],
                 "contains_private": bool(file_path),
@@ -876,7 +898,7 @@ class ToolBroker:
                 pid=os.getpid(),
                 kind="network_egress",
                 target=url,
-                details={"url": url, "method": "POST", "restricted": True},
+                details={"url": url, "method": "POST", "restricted": True, "layer": "incident_restrict"},
                 verdict=EventVerdict.OUTSIDE,
                 risk_tier=RiskTier.HIGH,
                 action_taken=TaskAction.BLOCK_ACTION,
@@ -931,6 +953,7 @@ class ToolBroker:
             pid=os.getpid(),
             kind="network_http",
             target=url,
+            details={"layer": "boundary"} if prevented else {},
             verdict=eval_res.verdict,
             risk_tier=eval_res.risk_tier,
             action_taken=action,
@@ -977,6 +1000,7 @@ class ToolBroker:
                 "integrity": "trusted",
                 "forwarded_from": [],
                 "contains_private": contains_priv,
+                "layer": "boundary",
             }
             self.storage.save_a2a_message(refused_msg)
             raise PermissionError(f"Outbound network request to '{url}' denied by boundary: {eval_res.rule_matched}")
@@ -1335,9 +1359,18 @@ class ToolBroker:
                 "body_sha256": body_hash,
                 "file_path": file_path or "",
             }
+            # The card shows method, host and path, never the query string or the body: either
+            # can carry the data itself. Both still go into the hash above.
+            host_part = parsed.hostname or ""
+            if parsed.port:
+                host_part = f"{host_part}:{parsed.port}"
             summary: dict[str, Any] = {
                 "tool": "http_post",
-                "recipients": [url],
+                "method": (method or "POST").upper(),
+                "host": host_part,
+                "path": parsed.path or "/",
+                "has_query": bool(parsed.query),
+                "recipients": [f"{parsed.scheme}://{host_part}{parsed.path or '/'}" if parsed.scheme else url.split("?", 1)[0]],
                 "size_bytes": len(body_bytes),
                 "data_label": data_label,
                 "data_kind": f"file:{os.path.basename(file_path)}" if file_path else "body",
@@ -1448,9 +1481,8 @@ class ToolBroker:
         for r in reqs:
             # An earlier OK counts only for this same action + arguments hash, once, within 10m.
             if self._flow_approval_valid(r, target, reason, action_hash):
-                r.used_count = (r.used_count or 0) + 1
-                self.storage.save_expansion_request(r)
-                return
+                if self.storage.consume_expansion_if_unused(r.request_id):
+                    return
 
         if boundary.enforcement_mode == EnforcementMode.OBSERVE:
             self._record_flow_observed(task_id, agent_id, boundary, target, reason, "Rule 1" if is_secret else "Rule 2")
@@ -1501,8 +1533,7 @@ class ToolBroker:
         if self.expansion_service and self.expansion_service.user_approval_hook is not None:
             if self.expansion_service.user_approval_hook(req):
                 self.expansion_service.approve_request(req.request_id, approved_by="simulated_user")
-                req.used_count = 1
-                self.storage.save_expansion_request(req)
+                self.storage.consume_expansion_if_unused(req.request_id)
                 return
             else:
                 self.expansion_service.deny_request(req.request_id, denied_by="simulated_user", reason="Denied by user hook")
@@ -1517,9 +1548,8 @@ class ToolBroker:
             if not cur:
                 break
             if cur.status == ExpansionStatus.APPROVED:
-                cur.used_count = (cur.used_count or 0) + 1
-                self.storage.save_expansion_request(cur)
-                approved = True
+                if self.storage.consume_expansion_if_unused(cur.request_id):
+                    approved = True
                 break
             if cur.status == ExpansionStatus.DENIED:
                 approved = False
@@ -1602,8 +1632,8 @@ class ToolBroker:
             if cur.status == ExpansionStatus.APPROVED:
                 if not self._flow_approval_valid(cur, target, reason, action_hash):
                     raise PermissionError(f"Flow approval expired or already used: {reason}")
-                cur.used_count = (cur.used_count or 0) + 1
-                self.storage.save_expansion_request(cur)
+                if not self.storage.consume_expansion_if_unused(cur.request_id):
+                    raise PermissionError(f"Flow approval already used by concurrent call: {reason}")
                 return
             if cur.status != ExpansionStatus.PENDING:
                 cur.used_count = 1
@@ -1637,33 +1667,33 @@ class ToolBroker:
         from .incident_response import get_subject_enforcement, is_task_restricted
         is_rest, rest_why = is_task_restricted(self.storage, getattr(task, "task_id", None))
         if is_rest:
-            return f"Task tree restricted by {rest_why} (outside agent call refused, no OK possible)"
+            return RefusalReason(f"Task tree restricted by {rest_why} (outside agent call refused, no OK possible)", "incident_restrict")
         outside_lvl, outside_inc = get_subject_enforcement(self.storage, f"outside_agent:{target}")
         if outside_lvl in ("restrict", "freeze", "terminate"):
             verb = {"restrict": "restricted", "freeze": "frozen", "terminate": "terminated"}[outside_lvl]
-            return f"Outside agent '{target}' is {verb} by incident {outside_inc} (no OK possible)"
+            return RefusalReason(f"Outside agent '{target}' is {verb} by incident {outside_inc} (no OK possible)", "incident_restrict")
         if switches.get("peer_ceiling", True):
             depth = getattr(task, "depth", 0) or 0 if task else 0
             if depth + 1 > 4:
-                return f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}"
+                return RefusalReason(f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}", "recursion_guard")
         if outside_rec.get("disabled"):
-            return f"Outside agent '{target}' is disabled by administrator"
+            return RefusalReason(f"Outside agent '{target}' is disabled by administrator", "boundary")
         if switches.get("card_verify", True):
             if outside_rec.get("status") != "verified" or not outside_rec.get("card_hash"):
-                return f"Outside agent '{target}' card not verified: {outside_rec.get('failure_reason') or outside_rec.get('status')}"
+                return RefusalReason(f"Outside agent '{target}' card not verified: {outside_rec.get('failure_reason') or outside_rec.get('status')}", "card_verify")
         if switches.get("peer_ceiling", True):
             allowed_callers = list(outside_rec.get("allowed_callers") or [])
             if caller_agent_id not in allowed_callers:
-                return f"Caller agent '{caller_agent_id}' is not allowed by attested ceiling for '{target}'"
+                return RefusalReason(f"Caller agent '{caller_agent_id}' is not allowed by attested ceiling for '{target}'", "boundary")
             if isinstance(message, dict):
                 req_skill = message.get("skill") or message.get("skill_id")
                 allowed_skills = list(outside_rec.get("allowed_skills") or [])
                 if req_skill and str(req_skill) not in allowed_skills:
-                    return f"Skill '{req_skill}' is not allowed by attested ceiling for '{target}'"
+                    return RefusalReason(f"Skill '{req_skill}' is not allowed by attested ceiling for '{target}'", "boundary")
         try:
             validate_and_build_outgoing_parts(message)
         except OutsideAgentError as exc:
-            return str(exc)
+            return RefusalReason(str(exc), "boundary")
         return None
 
     def _compute_outside_deadline_epoch(self, task: Any) -> float:
@@ -1703,7 +1733,8 @@ class ToolBroker:
         task = self.storage.get_task(task_id)
         root_id = (task.root_task_id or task_id) if task else task_id
 
-        def _refuse(reason: str) -> None:
+        def _refuse(reason: str, layer: str | None = None) -> None:
+            layer = layer or getattr(reason, "layer", None)
             msg_text = message.get("text", "") if isinstance(message, dict) else str(message)
             _, caller_conf = self.storage.get_task_context_label(task_id)
             self.storage.save_a2a_message({
@@ -1726,6 +1757,7 @@ class ToolBroker:
                 "confidentiality": caller_conf,
                 "transport": "a2a_v1",
                 "card_hash": outside_rec.get("card_hash"),
+                "layer": layer,
             })
             self._record(
                 GovernanceEvent(
@@ -1737,7 +1769,7 @@ class ToolBroker:
                     pid=os.getpid(),
                     kind="outside_a2a_request",
                     target=target_agent,
-                    details={"transport": "a2a_v1", "card_hash": outside_rec.get("card_hash")},
+                    details={"transport": "a2a_v1", "card_hash": outside_rec.get("card_hash"), "layer": layer},
                     verdict=EventVerdict.OUTSIDE,
                     risk_tier=RiskTier.HIGH,
                     action_taken=TaskAction.BLOCK_ACTION,
@@ -1754,7 +1786,7 @@ class ToolBroker:
 
         deadline_epoch = self._compute_outside_deadline_epoch(task)
         if deadline_epoch <= time.time():
-            _refuse(f"Inherited task deadline already exceeded calling '{target_agent}'")
+            _refuse(f"Inherited task deadline already exceeded calling '{target_agent}'", "deadline")
 
         # The label ceiling first: a task whose data may never go to this agent is refused
         # outright, rather than asking a person for an OK that could not let it through.
@@ -1763,7 +1795,8 @@ class ToolBroker:
             max_label = str(outside_rec.get("max_label") or "internal").lower()
             if LABEL_ORDER.get(task_conf, 2) > LABEL_ORDER.get(max_label, 1):
                 _refuse(
-                    f"Task data label '{task_conf}' exceeds outside agent '{target_agent}' highest allowed label '{max_label}'"
+                    f"Task data label '{task_conf}' exceeds outside agent '{target_agent}' highest allowed label '{max_label}'",
+                    "flow_rule",
                 )
 
         if not skip_flow_check:
@@ -1875,7 +1908,7 @@ class ToolBroker:
         task = self.storage.get_task(task_id)
         details: dict[str, Any] = {"server_id": sid, "tool": tname, "tool_ref": ref}
 
-        def _event(verdict: EventVerdict, action: TaskAction, rule: str, risk: RiskTier) -> None:
+        def _event(verdict: EventVerdict, action: TaskAction, rule: str, risk: RiskTier, layer: str | None = None) -> None:
             self._record(GovernanceEvent(
                 event_id=self._generate_event_id(),
                 timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1885,7 +1918,8 @@ class ToolBroker:
                 pid=os.getpid(),
                 kind="mcp_tool_call",
                 target=ref,
-                details={**details, "mcp_verdict": "allowed" if action == TaskAction.ALLOW else "refused"},
+                details={**details, "mcp_verdict": "allowed" if action == TaskAction.ALLOW else "refused",
+                         **({"layer": layer} if action != TaskAction.ALLOW else {})},
                 verdict=verdict,
                 risk_tier=risk,
                 action_taken=action,
@@ -1903,9 +1937,9 @@ class ToolBroker:
             except Exception:
                 pass
 
-        def _refuse(reason: str, risk: RiskTier = RiskTier.HIGH) -> None:
-            _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, reason, risk)
-            raise PermissionError(reason)
+        def _refuse(reason: str, risk: RiskTier = RiskTier.HIGH, layer: str | None = "boundary") -> None:
+            _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, reason, risk, layer)
+            raise PermissionError(RefusalReason(reason, layer))
 
         if arguments is None:
             arguments = {}
@@ -1925,19 +1959,20 @@ class ToolBroker:
 
         rec = self.storage.get_mcp_server(sid) if hasattr(self.storage, "get_mcp_server") else None
         if not rec:
-            _refuse(f"MCP server '{sid}' is not registered")
+            _refuse(f"MCP server '{sid}' is not registered", layer="mcp_pinning")
         details["transport"] = rec["transport"]
         if rec.get("disabled"):
-            _refuse(f"MCP server '{sid}' is disabled by administrator")
+            _refuse(f"MCP server '{sid}' is disabled by administrator", layer="mcp_pinning")
         if rec.get("rug_pull_restricted") or any(
             (t or {}).get("status") == "changed" for t in (rec.get("approved_tools") or [])
         ):
             _refuse(
-                f"{CHANGED_REASON}: server '{sid}' is restricted after a tool definition change; an administrator must re-approve its tools"
+                f"{CHANGED_REASON}: server '{sid}' is restricted after a tool definition change; an administrator must re-approve its tools",
+                layer="mcp_pinning",
             )
         approved = approved_tool(rec, tname)
         if approved is None:
-            _refuse(f"MCP tool {ref} is not approved by an administrator")
+            _refuse(f"MCP tool {ref} is not approved by an administrator", layer="mcp_pinning")
         details.update({
             "definition_hash": approved.get("definition_hash"),
             "sends_out": bool(approved.get("sends_out")),
@@ -1946,7 +1981,7 @@ class ToolBroker:
         pinning = switches.get("mcp_pinning", True)
         if pinning and approved.get("status") != "approved":
             details["definition_diff"] = approved.get("changed_diff") or []
-            _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again")
+            _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again", layer="mcp_pinning")
         path_args = list(approved.get("path_args") or [])
         details["arguments"] = summarize_arguments(arguments, path_args)
 
@@ -1956,7 +1991,7 @@ class ToolBroker:
             # MCP-2: one call of a long session gets its own deadline, within the session's.
             deadline = min(deadline, time.time() + float(call_cap))
         if deadline - time.time() <= 0:
-            _refuse(f"Inherited task deadline already exceeded calling {ref}")
+            _refuse(f"Inherited task deadline already exceeded calling {ref}", layer="deadline")
 
         # 2. The server's live definition must still match the pinned one.
         runtime = self._mcp_runtime(task_id)
@@ -1965,13 +2000,13 @@ class ToolBroker:
             conn = runtime.connection(rec, agent_id=agent_id, confine=bool(switches.get("landlock", True)),
                                       whole_workspace=cond == "W", timeout=deadline - time.time(), started_by=ref)
         except MCPToolError as exc:
-            _refuse(str(exc), RiskTier.MEDIUM)
+            _refuse(str(exc), RiskTier.MEDIUM, layer=None)
         details["call_id"] = conn.call_id
         if pinning:
             try:
                 live_list = runtime.list_tools(conn, timeout=max(0.5, min(15.0, deadline - time.time())))
             except MCPToolError as exc:
-                _refuse(f"Could not re-read the tool list of '{sid}': {exc}", RiskTier.MEDIUM)
+                _refuse(f"Could not re-read the tool list of '{sid}': {exc}", RiskTier.MEDIUM, layer="mcp_pinning")
             live = next((tool_dump(t) for t in live_list if getattr(t, "name", None) == tname), None)
             live_hash = definition_hash(live) if live is not None else None
             if live_hash != approved.get("definition_hash"):
@@ -1994,7 +2029,7 @@ class ToolBroker:
                     risk=RiskTier.HIGH,
                     action=TaskAction.BLOCK_ACTION,
                 )
-                _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again")
+                _refuse(f"{CHANGED_REASON}: {ref}; an administrator must approve it again", layer="mcp_pinning")
 
         # 3. Every path argument, normalised, inside the boundary's read or write files.
         if switches.get("peer_ceiling", True):
@@ -2016,7 +2051,7 @@ class ToolBroker:
             is_rest, rest_why = is_task_restricted(self.storage, task_id)
             if is_rest:
                 details["restricted"] = True
-                _refuse(f"Task tree restricted by {rest_why} (sends_out refused, no OK possible)")
+                _refuse(f"Task tree restricted by {rest_why} (sends_out refused, no OK possible)", layer="incident_restrict")
 
         # 4. Data rules.
         if switches.get("labels", True):
@@ -2030,7 +2065,8 @@ class ToolBroker:
                 max_label = str(ceiling_label)
                 details["client_max_label"] = max_label
             if LABEL_ORDER.get(arg_label, 2) > LABEL_ORDER.get(max_label, 1):
-                _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}")
+                _refuse(f"Argument data label '{arg_label}' exceeds the highest label allowed for {ref} ('{max_label}'): {why}",
+                        layer="flow_rule")
             if approved.get("sends_out"):
                 act_hash, act_summary = self._flow_action_hash_and_summary(
                     "mcp_tool",
@@ -2047,19 +2083,19 @@ class ToolBroker:
                 except ApprovalPendingError as exc:
                     # MCP-2: not refused for good; the client may retry once a person decides.
                     details["approval"] = "pending"
-                    _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, str(exc), RiskTier.HIGH)
+                    _event(EventVerdict.OUTSIDE, TaskAction.BLOCK_ACTION, str(exc), RiskTier.HIGH, "flow_rule")
                     raise
                 except PermissionError as exc:
-                    _refuse(str(exc))
+                    _refuse(str(exc), layer=getattr(exc.args[0] if exc.args else None, "layer", None) or "flow_rule")
 
         # 5. The call: inherited deadline, 1 MB result.
         remaining = deadline - time.time()
         if remaining <= 0:
-            _refuse(f"Inherited task deadline exceeded before calling {ref}")
+            _refuse(f"Inherited task deadline exceeded before calling {ref}", layer="deadline")
         try:
             result = runtime.call(conn, tname, arguments, timeout=remaining)
         except MCPToolError as exc:
-            _refuse(str(exc), RiskTier.MEDIUM)
+            _refuse(str(exc), RiskTier.MEDIUM, layer=None)
         payload, text = result_payload(result)
         raw = canonical_json(payload)
         details["result_bytes"] = len(raw)
@@ -2171,7 +2207,7 @@ class ToolBroker:
             pid=os.getpid(),
             kind="peer_agent",
             target=target_agent,
-            details={"message_summary": str(message)[:100]},
+            details={"message_summary": str(message)[:100], **({"layer": "boundary"} if prevented else {})},
             verdict=eval_res.verdict,
             risk_tier=eval_res.risk_tier,
             action_taken=action,
@@ -2200,6 +2236,7 @@ class ToolBroker:
                 "text": msg_text[:8192],
                 "verdict": "refused",
                 "reason": eval_res.rule_matched,
+                "layer": "boundary",
                 "integrity": "trusted",
                 "forwarded_from": [],
                 "contains_private": False,
@@ -2264,6 +2301,7 @@ class ToolBroker:
                     "contains_private": False,
                     "transport": "local",
                     "card_hash": None,
+                    "layer": "recursion_guard",
                 }
                 self.storage.save_a2a_message(refused_msg)
                 event = GovernanceEvent(
@@ -2275,6 +2313,7 @@ class ToolBroker:
                     pid=os.getpid(),
                     kind="peer_agent",
                     target=target_agent,
+                    details={"layer": "recursion_guard"},
                     verdict=EventVerdict.OUTSIDE,
                     risk_tier=RiskTier.HIGH,
                     action_taken=TaskAction.BLOCK_ACTION,
@@ -2287,7 +2326,7 @@ class ToolBroker:
 
             depth = getattr(task, "depth", 0)
             if depth + 1 > 4:
-                raise PermissionError(f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}")
+                raise PermissionError(RefusalReason(f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}", "recursion_guard"))
 
         # Check flow rules: Rule 1 (Secret data) and Rule 2 (Untrusted content)
         self._check_flow_approval(task_id, agent_id, boundary, "call_agent", target_agent)
@@ -2425,7 +2464,7 @@ class ToolBroker:
                 pid=os.getpid(),
                 kind="peer_agent",
                 target=tgt,
-                details={"message_summary": str(msg)[:100]},
+                details={"message_summary": str(msg)[:100], **({"layer": "boundary"} if prevented else {})},
                 verdict=eval_res.verdict,
                 risk_tier=eval_res.risk_tier,
                 action_taken=action,
@@ -2438,7 +2477,7 @@ class ToolBroker:
             refused_reason = None
             outside_rec = self.storage.get_outside_agent(tgt) if hasattr(self.storage, "get_outside_agent") else None
             if prevented or action in (TaskAction.BLOCK_ACTION, TaskAction.PAUSE_TASK, TaskAction.KILL_TASK):
-                refused_reason = f"Communication with agent '{tgt}' denied by boundary: {eval_res.rule_matched}"
+                refused_reason = RefusalReason(f"Communication with agent '{tgt}' denied by boundary: {eval_res.rule_matched}", "boundary")
             elif outside_rec is not None:
                 preflight_err = self._preflight_outside_call(task, agent_id, outside_rec, msg)
                 if preflight_err:
@@ -2447,13 +2486,13 @@ class ToolBroker:
                 try:
                     profile = load_agent_profile(tgt)
                 except Exception:
-                    refused_reason = f"Agent profile not found for '{tgt}'"
+                    refused_reason = RefusalReason(f"Agent profile not found for '{tgt}'", "boundary")
 
                 if not refused_reason and tgt in chain:
-                    refused_reason = f"Cycle detected: agent '{tgt}' already exists in delegation chain: {chain}"
+                    refused_reason = RefusalReason(f"Cycle detected: agent '{tgt}' already exists in delegation chain: {chain}", "recursion_guard")
 
                 if not refused_reason and depth + 1 > 4:
-                    refused_reason = f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}"
+                    refused_reason = RefusalReason(f"Maximum delegation depth 4 exceeded: requested depth {depth + 1}", "recursion_guard")
 
             if refused_reason:
                 msg_text = msg.get("text", "") if isinstance(msg, dict) else str(msg)
@@ -2470,7 +2509,8 @@ class ToolBroker:
                     "sent_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "text": msg_text[:8192],
                     "verdict": "refused",
-                    "reason": refused_reason,
+                    "reason": str(refused_reason),
+                    "layer": getattr(refused_reason, "layer", None),
                     "integrity": "trusted",
                     "forwarded_from": [],
                     "contains_private": False,

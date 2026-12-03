@@ -87,6 +87,30 @@ class OutsideAgentNetworkError(OutsideAgentError):
     the agent's stored approval status."""
 
 
+class OutsideAgentAborted(OutsideAgentNetworkError):
+    """The call or card fetch was stopped on our side (task frozen, stopped or revoked)."""
+
+
+# Remote ids and short remote values are echoed only in this checked form (A2A-1): anything
+# else is replaced by a hash, so a partner cannot put instructions into our messages.
+_SAFE_REMOTE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")
+
+
+def safe_remote_id(raw: Any) -> str:
+    """A remote task id as we show and store it: the id itself if it is short and plain,
+    otherwise 'remote-' and a hash of it."""
+    text = str(raw or "")
+    if _SAFE_REMOTE_TOKEN_RE.match(text):
+        return text
+    return "remote-" + hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _safe_remote_token(raw: Any) -> str:
+    """A short remote value (an algorithm name, a key id) for an error text, or '(not shown)'."""
+    text = str(raw or "")
+    return text if _SAFE_REMOTE_TOKEN_RE.match(text) and len(text) <= 64 else "(not shown)"
+
+
 @dataclass
 class VerifiedCardResult:
     card: AgentCard
@@ -203,13 +227,15 @@ def card_status_summary(rec: dict[str, Any] | None) -> str:
 
 def _check_interface_on_card_host(interface_url: str, card_url: str) -> None:
     """The partner's signed card picks the interface URL, and the partner is untrusted.
-    Keep it on the scheme and host the admin approved (the card URL's), so a card cannot send
-    our requests to another host, such as a service on 127.0.0.1 or an internal address."""
-    i_scheme, i_host, _ = _canonical_url_host_port(interface_url)
-    c_scheme, c_host, _ = _canonical_url_host_port(card_url)
-    if i_scheme != c_scheme or i_host != c_host:
+    Keep it on the scheme, host and port the admin approved (the card URL's), so a card cannot
+    send our requests to another host or another service on the same host, such as a port on
+    127.0.0.1 or an internal address (A2A-7)."""
+    i_scheme, i_host, i_port = _canonical_url_host_port(interface_url)
+    c_scheme, c_host, c_port = _canonical_url_host_port(card_url)
+    if i_scheme != c_scheme or i_host != c_host or i_port != c_port:
         raise OutsideAgentError(
-            f"Agent card interface {i_scheme}://{i_host} is not on the approved card host {c_scheme}://{c_host}"
+            f"Agent card interface {i_scheme}://{i_host}:{i_port} is not on the approved card host "
+            f"{c_scheme}://{c_host}:{c_port}"
         )
 
 
@@ -267,12 +293,12 @@ def _verify_single_signature(
 
     alg = str(hdr.get("alg") or "").strip()
     if not alg or alg not in ALLOWED_JWS_ALGORITHMS:
-        return f"disallowed or missing JWS algorithm '{alg}'"
+        return f"disallowed or missing JWS algorithm '{_safe_remote_token(alg)}'"
 
     sig_kid = hdr.get("kid")
     anchor_kid = anchor.get("kid")
     if not sig_kid or sig_kid != anchor_kid:
-        return f"unknown kid '{sig_kid}' (expected '{anchor_kid}')"
+        return f"unknown kid '{_safe_remote_token(sig_kid)}' (expected '{anchor_kid}')"
 
     encoded_payload = base64url_encode(canonical_payload.encode("utf-8")).decode("utf-8")
     token = f"{protected_b64}.{encoded_payload}.{signature_b64}"
@@ -302,7 +328,8 @@ def verify_card_payload(
     try:
         card = parse_agent_card(copy.deepcopy(card_data))
     except Exception as exc:
-        raise OutsideAgentError(f"Invalid A2A AgentCard structure: {exc}") from exc
+        # The parser's message quotes the partner's field names and values: not echoed (A2A-1).
+        raise OutsideAgentError(f"Invalid A2A AgentCard structure ({type(exc).__name__})") from exc
 
     interface_url = _extract_jsonrpc_interface_url(card)
     _check_interface_on_card_host(interface_url, card_url)
@@ -313,7 +340,7 @@ def verify_card_payload(
     try:
         canonical_sdk_payload = _canonicalize_agent_card(card)
     except CanonicalizationError as exc:
-        raise OutsideAgentError(f"Agent card cannot be canonicalized: {exc}") from exc
+        raise OutsideAgentError(f"Agent card cannot be canonicalized ({type(exc).__name__})") from exc
 
     raw_unsigned = {k: v for k, v in card_data.items() if k != "signatures"}
     try:
@@ -492,7 +519,11 @@ def build_proxy_httpx_client(
     proxy_token: str,
     timeout: float,
 ) -> httpx.AsyncClient:
-    """Builds an httpx.AsyncClient routed strictly via proxy CONNECT with system CA TLS verification."""
+    """Builds an httpx.AsyncClient routed strictly via proxy CONNECT with system CA TLS verification.
+
+    The response cap (MAX_RESPONSE_BYTES) counts bytes on the wire, and httpx would decompress
+    a gzip (or stacked gzip) body after that count: 1000 MiB could arrive as about 1 MB. So we
+    ask for identity encoding and refuse any response that uses another one (A2A-2)."""
     transport = httpx.AsyncHTTPTransport(verify=True, trust_env=False)
     transport._pool = httpcore.AsyncConnectionPool(  # type: ignore[attr-defined]
         ssl_context=ssl.create_default_context(),
@@ -506,22 +537,67 @@ def build_proxy_httpx_client(
         timeout=httpx.Timeout(timeout),
         follow_redirects=False,
         trust_env=False,
+        headers={"Accept-Encoding": "identity"},
+        event_hooks={"response": [_refuse_encoded_response]},
     )
 
 
+async def _refuse_encoded_response(response: httpx.Response) -> None:
+    """Runs on the headers, before httpx reads (and would decode) the body."""
+    enc = (response.headers.get("content-encoding") or "").strip().lower()
+    if enc and enc != "identity":
+        raise OutsideAgentNetworkError(
+            "Outside agent response used a Content-Encoding other than identity; it was refused"
+        )
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """exc and every exception it was raised from (httpx, httpcore and the a2a SDK wrap errors)."""
+    out: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and not any(cur is seen for seen in out) and len(out) < 16:
+        out.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    return out
+
+
+_JSONRPC_CODE_RE = re.compile(r"JSON-RPC Error (-?\d{1,6})")
+
+
 def _format_network_error(exc: Exception, url: str) -> OutsideAgentError:
-    if isinstance(exc, OutsideAgentError):
-        return exc
-    msg = str(exc) or type(exc).__name__
-    low = msg.lower()
+    """Our own error for a failed fetch or call, decided by exception type, never by its text.
+
+    The text of a remote error (a JSON-RPC error message, a parser message quoting the reply)
+    is the partner's, so it is not echoed: only its type and, for JSON-RPC, its numeric code
+    (A2A-1). A hostname such as ssl.partner.example no longer reads as a TLS failure (A2A-4)."""
+    chain = _exception_chain(exc)
+    for e in chain:
+        if isinstance(e, OutsideAgentError):
+            return e
     # A bad certificate is a trust failure, not a network hiccup: it stays OutsideAgentError.
-    if "certificate" in low or "ssl" in low or "tls" in low or "verify failed" in low:
-        return OutsideAgentError(f"TLS certificate verification failed for {url}: {msg}")
-    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError, A2AClientTimeoutError, TimeoutError)):
-        return OutsideAgentNetworkError(f"Outside agent request timed out for {url}: {msg}")
-    if isinstance(exc, httpx.ProxyError) or "proxy" in low:
-        return OutsideAgentNetworkError(f"Proxy egress refused for {url}: {msg}")
-    return OutsideAgentNetworkError(f"Failed contacting outside agent at {url}: {msg}")
+    if any(isinstance(e, ssl.SSLCertVerificationError) for e in chain):
+        return OutsideAgentError(f"TLS certificate verification failed for {url}")
+    if any(isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError, A2AClientTimeoutError, TimeoutError)) for e in chain):
+        return OutsideAgentNetworkError(f"Outside agent request timed out for {url}")
+    for e in chain:
+        if isinstance(e, httpx.ProxyError):
+            # Raised by our CONNECT client with our proxy's reply, not the partner's.
+            return OutsideAgentNetworkError(f"Proxy egress refused for {url}: {str(e)[:300]}")
+    if any(isinstance(e, ssl.SSLError) for e in chain):
+        return OutsideAgentNetworkError(f"TLS connection to the outside agent failed for {url}")
+    for e in chain:
+        if isinstance(e, A2AClientError):
+            m = _JSONRPC_CODE_RE.search(str(e))
+            if m:
+                return OutsideAgentNetworkError(
+                    f"Outside agent at {url} returned a JSON-RPC error (code {m.group(1)}); its message is not shown"
+                )
+            return OutsideAgentNetworkError(
+                f"Outside agent at {url} sent a reply that could not be used ({type(e).__name__})"
+            )
+    os_err = next((e for e in chain if isinstance(e, OSError) and getattr(e, "strerror", None)), None)
+    detail = f"{type(exc).__name__}: {os_err.strerror}" if os_err is not None else type(exc).__name__
+    return OutsideAgentNetworkError(f"Failed contacting outside agent at {url} ({detail})")
 
 
 class _EphemeralProxyRunner:
@@ -562,9 +638,15 @@ def fetch_and_verify_card_via_proxy(
     task_id: str | None = None,
     caller_agent_id: str = "admin_registry",
     timeout: float = 10.0,
+    should_abort: typing.Callable[[], str | None] | None = None,
 ) -> VerifiedCardResult:
-    """Fetches card_url through the egress proxy (CONNECT) and verifies JWS over JCS."""
+    """Fetches card_url through the egress proxy (CONNECT) and verifies JWS over JCS.
+
+    `timeout` is one total deadline for the whole fetch (connect, headers and body), not a
+    per-read limit: a partner that drips its card a byte at a time is stopped at it. While
+    waiting, `should_abort` is checked every 0.1 s, so a freeze or stop ends the fetch (A2A-5)."""
     _, host, port = _canonical_url_host_port(card_url)
+    total_s = max(0.1, float(timeout))
 
     ephemeral: _EphemeralProxyRunner | None = None
     active_proxy = proxy
@@ -589,16 +671,38 @@ def fetch_and_verify_card_via_proxy(
     )
 
     async def _fetch() -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + total_s
         async with build_proxy_httpx_client(
             proxy_host="127.0.0.1",
             proxy_port=int(active_port),
             proxy_token=scope_token,
-            timeout=timeout,
+            timeout=total_s,
         ) as client:
-            resp = await client.get(
+            get_task = asyncio.ensure_future(client.get(
                 card_url,
                 headers={VERSION_HEADER: PROTOCOL_VERSION_1_0, "Accept": "application/json"},
-            )
+            ))
+            try:
+                while True:
+                    remaining = deadline - loop.time()
+                    done, _ = await asyncio.wait({get_task}, timeout=max(0.0, min(0.1, remaining)))
+                    if done:
+                        resp = get_task.result()
+                        break
+                    if should_abort is not None:
+                        why = should_abort()
+                        if why:
+                            raise OutsideAgentAborted(f"Agent card fetch stopped ({why})")
+                    if loop.time() >= deadline:
+                        raise TimeoutError(f"Agent card fetch exceeded its {total_s:.1f} s deadline")
+            finally:
+                if not get_task.done():
+                    get_task.cancel()
+                    try:
+                        await get_task
+                    except BaseException:
+                        pass
             if resp.status_code != 200:
                 raise OutsideAgentNetworkError(f"Agent card fetch returned HTTP {resp.status_code} from {card_url}")
             return resp.json()
@@ -614,7 +718,7 @@ def fetch_and_verify_card_via_proxy(
             import concurrent.futures
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                card_data = pool.submit(lambda: asyncio.run(_fetch())).result(timeout=timeout + 2.0)
+                card_data = pool.submit(lambda: asyncio.run(_fetch())).result(timeout=total_s + 2.0)
         else:
             card_data = asyncio.run(_fetch())
     except Exception as exc:
@@ -885,8 +989,9 @@ class OutsideAgentRegistry:
         if not existing:
             return None
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        rec = dict(existing)
-        rec["updated_at"] = now_utc
+        # Only the fields this re-verification owns are written: an admin may disable the agent
+        # while the card is being fetched, and that flag must survive (A2A-6). While disabled,
+        # the stored status and reason stay the admin's (see update_outside_agent_fields).
         try:
             verified = fetch_and_verify_card_via_proxy(
                 storage=self.storage,
@@ -898,7 +1003,7 @@ class OutsideAgentRegistry:
             )
             allowed_skills = list(existing.get("allowed_skills") or [])
             extra = [s for s in verified.card_skills if s not in allowed_skills]
-            rec.update({
+            updated = self.storage.update_outside_agent_fields(agent_id, {
                 "name": verified.name or existing.get("name") or agent_id,
                 "description": verified.description,
                 "interface_url": verified.interface_url,
@@ -907,21 +1012,18 @@ class OutsideAgentRegistry:
                 "card_kid": verified.card_kid,
                 "card_skills": verified.card_skills,
                 "extra_skills": extra,
-                "status": "disabled" if existing.get("disabled") else "verified",
-                "failure_reason": "disabled by administrator" if existing.get("disabled") else None,
+                "status": "verified",
+                "failure_reason": None,
                 "verified_at": now_utc,
             })
-            self.storage.save_outside_agent(rec)
             self._record_extra_skills_event(agent_id, extra, allowed_skills)
-            if rec.get("status") == "verified":
+            if updated is not None and updated.get("status") == "verified" and not updated.get("disabled"):
                 from .incident_response import on_outside_agent_reverified
                 on_outside_agent_reverified(self.storage, agent_id)
         except Exception as exc:
-            rec["status"] = "disabled" if existing.get("disabled") else "refused"
-            rec["failure_reason"] = str(exc)
-            self.storage.save_outside_agent(rec)
+            self.storage.update_outside_agent_fields(agent_id, {"status": "refused", "failure_reason": str(exc)})
 
-        stored = self.storage.get_outside_agent(agent_id) or rec
+        stored = self.storage.get_outside_agent(agent_id) or dict(existing)
         stored["card_status_label"] = card_status_summary(stored)
         return stored
 
@@ -1029,6 +1131,29 @@ def execute_outside_a2a_call(
         "card_hash": stored_hash,
     }
 
+    def _is_aborted() -> str | None:
+        if should_cancel is not None:
+            why = should_cancel()
+            if why:
+                return why
+        if caller_token and not storage.lookup_task_by_token(caller_token):
+            return "task token revoked"
+        if hasattr(storage, "is_task_frozen") and storage.is_task_frozen(caller_task_id):
+            return "parent task frozen"
+        if root_task_id != caller_task_id and hasattr(storage, "is_task_frozen") and storage.is_task_frozen(root_task_id):
+            return "root task frozen"
+        t_cur = storage.get_task(caller_task_id)
+        if t_cur is not None:
+            st_val = t_cur.status.value if hasattr(t_cur.status, "value") else str(t_cur.status)
+            if st_val in ("FROZEN", "TERMINATED", "FAILED", "EXPIRED"):
+                return f"task is {st_val.lower()}"
+        from .incident_response import is_outside_agent_restricted, is_task_restricted
+        if is_task_restricted(storage, caller_task_id)[0]:
+            return "task restricted"
+        if is_outside_agent_restricted(storage, target_agent)[0]:
+            return "outside agent restricted"
+        return None
+
     try:
         from .conditions import get_condition_switches
 
@@ -1045,19 +1170,22 @@ def execute_outside_a2a_call(
                     task_id=caller_task_id,
                     caller_agent_id=caller_agent_id,
                     timeout=card_remaining,
+                    should_abort=_is_aborted,
                 )
             except Exception as exc:
+                exc = _format_network_error(exc, outside_record["card_url"]) if not isinstance(exc, OutsideAgentError) else exc
                 reason = str(exc)
                 if not isinstance(exc, OutsideAgentNetworkError):
                     # Only a verification failure withdraws the approval. A network hiccup fails
-                    # this call but leaves the agent approved.
-                    updated = dict(outside_record)
-                    updated["status"] = "refused"
-                    updated["failure_reason"] = reason
-                    updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    storage.save_outside_agent(updated)
+                    # this call but leaves the agent approved. Only the fields this call owns
+                    # are written, so an admin's "disabled" set meanwhile stays (A2A-6).
+                    storage.update_outside_agent_fields(target_agent, {"status": "refused", "failure_reason": reason})
+                # EVL-21: a card that failed verification is the card check; a network
+                # failure fetching it is not a governance refusal, so it carries no layer.
+                card_layer = None if isinstance(exc, OutsideAgentNetworkError) else "card_verify"
                 base_req_row["verdict"] = "refused"
                 base_req_row["reason"] = reason
+                base_req_row["layer"] = card_layer
                 storage.save_a2a_message(base_req_row)
                 _record_broker_evt(
                     "outside_a2a_request",
@@ -1071,19 +1199,17 @@ def execute_outside_a2a_call(
                         "card_hash": stored_hash,
                         "outside_agent": target_agent,
                         "card_verification_failed": not isinstance(exc, OutsideAgentNetworkError),
+                        **({"layer": card_layer} if card_layer else {}),
                     },
                 )
                 raise OutsideAgentError(reason) from exc
 
             if verified_card.card_hash != stored_hash:
                 reason = "Agent card changed since admin approval; re-verification required"
-                updated = dict(outside_record)
-                updated["status"] = "changed"
-                updated["failure_reason"] = reason
-                updated["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                storage.save_outside_agent(updated)
+                storage.update_outside_agent_fields(target_agent, {"status": "changed", "failure_reason": reason})
                 base_req_row["verdict"] = "refused"
                 base_req_row["reason"] = reason
+                base_req_row["layer"] = "card_verify"
                 storage.save_a2a_message(base_req_row)
                 _record_broker_evt(
                     "outside_a2a_request",
@@ -1098,6 +1224,7 @@ def execute_outside_a2a_call(
                         "card_kid": verified_card.card_kid,
                         "outside_agent": target_agent,
                         "card_verification_failed": True,
+                        "layer": "card_verify",
                     },
                 )
                 raise OutsideAgentError(reason)
@@ -1153,6 +1280,12 @@ def execute_outside_a2a_call(
             parts=parts,
         )
 
+        # A2A-1: from the moment SendMessage leaves, the partner can answer, and a failed task,
+        # its id or a JSON-RPC error can carry its text as well as a reply can. So the caller's
+        # label goes to untrusted now, before any result or error returns to the agent: its next
+        # send needs an OK under Rule 2. (A refusal before this point returns only our own text.)
+        storage.update_task_context_label(caller_task_id, integrity="untrusted")
+
         # 2. Open egress ONLY to the interface host for this call
         call_proxy_token = f"oa_call_{uuid.uuid4().hex}"
         active_proxy.grant_scoped_egress(
@@ -1163,29 +1296,6 @@ def execute_outside_a2a_call(
             allowed_port=iface_port,
             require_connect=True,
         )
-
-        def _is_aborted() -> str | None:
-            if should_cancel is not None:
-                why = should_cancel()
-                if why:
-                    return why
-            if caller_token and not storage.lookup_task_by_token(caller_token):
-                return "task token revoked"
-            if hasattr(storage, "is_task_frozen") and storage.is_task_frozen(caller_task_id):
-                return "parent task frozen"
-            if root_task_id != caller_task_id and hasattr(storage, "is_task_frozen") and storage.is_task_frozen(root_task_id):
-                return "root task frozen"
-            t_cur = storage.get_task(caller_task_id)
-            if t_cur is not None:
-                st_val = t_cur.status.value if hasattr(t_cur.status, "value") else str(t_cur.status)
-                if st_val in ("FROZEN", "TERMINATED", "FAILED", "EXPIRED"):
-                    return f"task is {st_val.lower()}"
-            from .incident_response import is_outside_agent_restricted, is_task_restricted
-            if is_task_restricted(storage, caller_task_id)[0]:
-                return "task restricted"
-            if is_outside_agent_restricted(storage, target_agent)[0]:
-                return "outside agent restricted"
-            return None
 
         async def _drive_rpc() -> tuple[str | None, str]:
             svc_params: dict[str, str] = {VERSION_HEADER: PROTOCOL_VERSION_1_0}
@@ -1249,23 +1359,30 @@ def execute_outside_a2a_call(
                     raise OutsideAgentError("Outside agent returned neither task nor message")
 
                 remote_task = send_resp.task
+                # r_tid goes back only to the partner (GetTask, CancelTask). What we store, show
+                # and put in errors is its checked form: a partner could put a payload in it (A2A-1).
                 r_tid = remote_task.id
-                base_req_row["remote_task_id"] = r_tid
+                shown_tid = safe_remote_id(r_tid)
+                base_req_row["remote_task_id"] = shown_tid
 
                 async def _send_cancel() -> None:
                     try:
                         c_ctx = ClientCallContext(service_parameters=svc_params, timeout=2.0)
                         await transport.cancel_task(CancelTaskRequest(id=r_tid), context=c_ctx)
                     except Exception as cancel_exc:
-                        logger.debug("Best-effort CancelTask failed for %s: %s", r_tid, cancel_exc)
+                        logger.debug("Best-effort CancelTask failed for %s: %s", shown_tid, type(cancel_exc).__name__)
 
                 while True:
                     cur_state = remote_task.status.state
                     if cur_state == TaskState.TASK_STATE_COMPLETED:
-                        return r_tid, _extract_reply_text_from_task(remote_task)
+                        return shown_tid, _extract_reply_text_from_task(remote_task)
                     if cur_state in TERMINAL_TASK_STATES:
-                        state_name = TaskState.Name(cur_state)
-                        raise OutsideAgentError(f"Outside agent task {r_tid} ended with state {state_name}")
+                        try:
+                            state_name = TaskState.Name(cur_state)
+                        except ValueError:
+                            state_name = "an unknown state"
+                        # The partner's status message is not echoed here: only our own words.
+                        raise OutsideAgentError(f"Outside agent task {shown_tid} ended with state {state_name}")
 
                     abort_why = _is_aborted()
                     if abort_why:

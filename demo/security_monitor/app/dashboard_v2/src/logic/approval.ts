@@ -22,6 +22,61 @@ export interface ExpansionPreview {
   resource_type?: string;
   /** For a write request: the content snapshot the person reviews (exactly what lands on approval). */
   staged?: StagedSnapshot | null;
+  /** For a data-rule (flow) request: what the call will do, as the server summarised it. Never the data. */
+  flow_summary?: FlowSummary | null;
+}
+
+/** The server's summary of the call a flow OK would let through (no data text, only its shape). */
+export interface FlowSummary {
+  tool?: string | null;
+  method?: string | null;
+  host?: string | null;
+  path?: string | null;
+  has_query?: boolean | null;
+  recipients?: string[] | null;
+  size_bytes?: number | null;
+  data_label?: string | null;
+  data_kind?: string | null;
+  arg_keys?: string[] | null;
+}
+
+export interface FlowFact {
+  key: 'tool' | 'request' | 'recipients' | 'label' | 'size' | 'what' | 'args';
+  label: string;
+  value: string;
+}
+
+const DATA_LABEL: Record<string, string> = {
+  public: 'public',
+  internal: 'internal',
+  secret: 'private (secret)',
+};
+
+/** The rows of the "what this call will do" box: only fields the server returned, no data text. */
+export function flowSummaryFacts(s: FlowSummary | null | undefined): FlowFact[] {
+  if (!s) return [];
+  const out: FlowFact[] = [];
+  if (s.tool) out.push({ key: 'tool', label: 'Tool or agent', value: String(s.tool) });
+  if (s.method || s.path) {
+    const where = `${s.host ?? ''}${s.path ?? ''}`;
+    out.push({
+      key: 'request',
+      label: 'Request',
+      value: `${(s.method || '').toUpperCase()} ${where}`.trim() + (s.has_query ? ' (with a query string, not shown)' : ''),
+    });
+  }
+  const recips = (s.recipients ?? []).filter(Boolean).slice(0, 5);
+  if (recips.length) out.push({ key: 'recipients', label: 'Sends to', value: recips.join(', ') });
+  if (s.data_label) out.push({ key: 'label', label: 'Data label', value: DATA_LABEL[s.data_label] ?? s.data_label });
+  const size = formatBytes(s.size_bytes ?? null);
+  if (size) out.push({ key: 'size', label: 'Size', value: size });
+  if (s.data_kind) {
+    const kind = s.data_kind.startsWith('file:') ? `the file ${s.data_kind.slice(5)}` : 'a request body';
+    out.push({ key: 'what', label: 'Data sent', value: kind });
+  }
+  const keys = (s.arg_keys ?? []).filter(Boolean);
+  if (keys.length) out.push({ key: 'args', label: 'Argument names', value: keys.slice(0, 12).join(', ') });
+  return out;
 }
 
 export interface StagedSnapshot {
