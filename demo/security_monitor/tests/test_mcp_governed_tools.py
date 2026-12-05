@@ -798,7 +798,15 @@ def test_freeze_kills_the_stdio_server_and_nothing_is_left(tmp_path: Path) -> No
                 time.sleep(0.3)
                 lc._freeze("operator_test_freeze")
                 seen["after"] = cgroup_ctl.cgroup_pids(cgs[0])
-                seen["alive"] = [p for p in seen["pids"] if running(p)]
+                # A killed process leaves cgroup.procs early in its exit, a moment before it turns
+                # into a zombie, so give the exits up to 3 s. A process that escaped the cgroup
+                # and kept running would still be listed here after that.
+                deadline = time.monotonic() + 3.0
+                while True:
+                    seen["alive"] = [p for p in seen["pids"] if running(p)]
+                    if not seen["alive"] or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
                 return
             time.sleep(0.05)
 
