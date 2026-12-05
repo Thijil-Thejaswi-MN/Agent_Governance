@@ -1653,6 +1653,14 @@ class ActiveRunManager:
                 outcome, reason, final_resp = "failed", "", None
                 try:
                     launch_res = launcher.run(spec)
+                    if launch_res is not None and getattr(launch_res, "receipt_path", None):
+                        # PUSH-1: pushes can follow the receipt; they are sealed into it.
+                        try:
+                            storage.set_task_receipt_path(task_id, str(launch_res.receipt_path))
+                            from .a2a_push import reseal_receipt
+                            reseal_receipt(storage, task_id)
+                        except Exception:
+                            logger.exception("could not record the receipt path of inbound run %s", task_id)
                     outcome, reason = classify_run_outcome(launcher, storage, task_id)
                     if launch_res and launch_res.shim_result:
                         final_resp = launch_res.shim_result.get("final_response") or ""

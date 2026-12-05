@@ -297,8 +297,12 @@ def create_outside_caller(
     allowed_agents: list[str],
     ceiling: dict[str, Any] | None = None,
     max_open_tasks: int = 4,
+    push_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
+    from .a2a_push import normalize_push_hosts
+
     cid = _validate_id(caller_id, "caller_id")
+    clean_push_hosts = normalize_push_hosts(push_hosts)
     dname = str(display_name or "").strip()
     if not dname:
         raise ValueError("display_name is required")
@@ -325,6 +329,7 @@ def create_outside_caller(
         "allowed_agents": _normalize_str_list(allowed_agents),
         "ceiling": clean_ceiling,
         "max_open_tasks": int(max_open_tasks),
+        "push_hosts": clean_push_hosts,
         "revoked": False,
         "revoked_at": None,
         "created_at": now_utc,
@@ -395,6 +400,12 @@ def get_public_base_url() -> str:
     return "http://127.0.0.1:8000"
 
 
+def _push_enabled() -> bool:
+    from .a2a_push import push_enabled
+
+    return push_enabled()
+
+
 def build_signed_agent_card(storage: GovernanceStorage, agent_id: str) -> dict[str, Any] | None:
     exposed = storage.get_exposed_agent(agent_id)
     if not exposed or not exposed.get("exposed"):
@@ -445,7 +456,7 @@ def build_signed_agent_card(storage: GovernanceStorage, agent_id: str) -> dict[s
         default_output_modes=["text/plain", "application/json"],
         capabilities=AgentCapabilities(
             streaming=True,
-            push_notifications=False,
+            push_notifications=_push_enabled(),
             extensions=[
                 AgentExtension(
                     uri=_CEILING_EXTENSION_URI,
@@ -1017,6 +1028,54 @@ def _start_inbound_task(
     return storage.get_inbound_a2a_task(a2a_task_id), None
 
 
+def _handle_push_config_method(
+    storage: GovernanceStorage,
+    *,
+    method: str,
+    req_id: Any,
+    params: dict[str, Any],
+    caller: dict[str, Any],
+    agent_id: str,
+    check_owner: bool,
+    condition: str = "C",
+) -> JSONResponse:
+    """PUSH-1: Create, Get, List and Delete push notification configs, for the caller's own tasks."""
+    from . import a2a_push
+
+    if not a2a_push.push_enabled():
+        return _jsonrpc_error(req_id, -32003, "Push notifications are not supported")
+    a2a_task_id = str(params.get("taskId") or params.get("task_id") or "").strip()
+    rec = storage.get_inbound_a2a_task(a2a_task_id) if a2a_task_id else None
+    if not rec or rec["agent_id"] != agent_id or (check_owner and rec["caller_id"] != caller["caller_id"]):
+        if rec and rec["agent_id"] == agent_id:
+            _record_inbound_refusal(storage, caller_id=caller["caller_id"], agent_id=agent_id,
+                                    what=method, gov_task_id=rec.get("gov_task_id"))
+        return _jsonrpc_error(req_id, -32001, "Task not found")
+
+    if method == "CreateTaskPushNotificationConfig":
+        try:
+            cfg = a2a_push.create_config(storage, rec, caller, params, condition=condition)
+        except a2a_push.PushRefused as err:
+            code = -32004 if err.layer == "incident_restrict" else -32602
+            return _jsonrpc_error(req_id, code, f"Push notification config refused: {err}",
+                                  data={"reason": err.code})
+        return _jsonrpc_ok(req_id, a2a_push.config_to_dict(cfg))
+
+    cfg_id = str(params.get("id") or "").strip()
+    if method == "ListTaskPushNotificationConfigs":
+        cfgs = storage.list_push_configs(a2a_task_id)
+        return _jsonrpc_ok(req_id, {"configs": [a2a_push.config_to_dict(c) for c in cfgs]})
+    if method == "GetTaskPushNotificationConfig":
+        cfg = storage.get_push_config(a2a_task_id, cfg_id) if cfg_id else None
+        if cfg is None:
+            return _jsonrpc_error(req_id, -32001, "Push notification config not found")
+        return _jsonrpc_ok(req_id, a2a_push.config_to_dict(cfg))
+    # DeleteTaskPushNotificationConfig
+    if not cfg_id or not a2a_push.delete_config(storage, rec, cfg_id):
+        return _jsonrpc_error(req_id, -32001, "Push notification config not found")
+    return _jsonrpc_ok(req_id, {})
+
+
 # ---------------------------------------------------------------------------
 # Public A2A v1.0 Endpoints (no require_operator_access)
 # ---------------------------------------------------------------------------
@@ -1108,7 +1167,21 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
     params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
 
     if method in _PUSH_CONFIG_METHODS:
-        return _jsonrpc_error(req_id, -32003, "Push notifications are not supported")
+        return await asyncio.to_thread(
+            _handle_push_config_method, storage, method=method, req_id=req_id, params=params,
+            caller=caller, agent_id=agent_id, check_owner=bool(switches.get("inbound_auth", True)),
+            condition=eval_cond,
+        )
+
+    if method in ("SendMessage", "SendStreamingMessage"):
+        cfg_in = params.get("configuration") if isinstance(params.get("configuration"), dict) else {}
+        if cfg_in.get("taskPushNotificationConfig") or cfg_in.get("task_push_notification_config"):
+            # PUSH-1: a push config is checked against a task the caller owns, so it is set with
+            # CreateTaskPushNotificationConfig once the task exists, never along with the message.
+            return _jsonrpc_error(
+                req_id, -32602,
+                "Set push notification configs with CreateTaskPushNotificationConfig after the task starts",
+            )
 
     if method == "SendMessage":
         rec, err = await asyncio.to_thread(

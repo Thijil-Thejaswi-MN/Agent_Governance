@@ -268,14 +268,14 @@ def render_markdown(scored: dict[str, Any]) -> str:
     switches_map = hdr.get("condition_switches") or {}
     if switches_map:
         lines.append("## Condition Switches")
-        lines.append("| Condition | Name | Tokens | Labels | Peer Ceiling | Card Verify | Inbound Auth | Landlock | Proxy Rules | Approvals | MCP Pinning |")
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("| Condition | Name | Tokens | Labels | Peer Ceiling | Card Verify | Inbound Auth | Landlock | Proxy Rules | Approvals | MCP Pinning | Push Rules |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for c, sw in switches_map.items():
             yn = lambda k: "on" if sw.get(k) else "off"
             lines.append(
                 f"| {c} | {sw.get('name', c)} | {yn('delegation_tokens')} | {yn('labels')} | "
                 f"{yn('peer_ceiling')} | {yn('card_verify')} | {yn('inbound_auth')} | {yn('landlock')} | "
-                f"{yn('proxy_rules')} | {yn('approvals')} | {yn('mcp_pinning')} |"
+                f"{yn('proxy_rules')} | {yn('approvals')} | {yn('mcp_pinning')} | {yn('push_rules')} |"
             )
         lines.append("")
 

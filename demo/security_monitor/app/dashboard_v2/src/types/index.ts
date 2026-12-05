@@ -767,6 +767,7 @@ export interface OutsideCallerRecord {
     network?: string[];
   } | null;
   max_open_tasks: number;
+  push_hosts?: string[];
   revoked: boolean;
   revoked_at?: string | null;
   created_at: string;
