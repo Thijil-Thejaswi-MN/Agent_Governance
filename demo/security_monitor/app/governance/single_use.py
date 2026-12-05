@@ -43,7 +43,8 @@ def consume_single_use(storage: Any, boundary: Any, resource_type: str, access: 
             continue
         if req.resource_type != resource_type or not grant_matches(resource_type, req.resource_target, access):
             continue
-        storage.increment_expansion_usage(req.request_id)
+        if not storage.consume_expansion_if_unused(req.request_id):
+            continue
         entries = getattr(boundary, _LISTS[resource_type])
         if req.resource_target in entries:
             entries.remove(req.resource_target)

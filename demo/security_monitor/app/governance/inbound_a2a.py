@@ -82,6 +82,37 @@ _PUSH_CONFIG_METHODS = {
 }
 _CEILING_EXTENSION_URI = "urn:agent-governance:inbound-ceiling:v1"
 
+# A2A-9: one caller may hold at most this many open SSE streams (each lives up to
+# INBOUND_STREAM_MAX_S). A slot is freed when its stream ends; a slot whose stream never ran
+# (the client went away before the first byte) lapses after the stream's longest life.
+INBOUND_STREAM_MAX_S = 120.0
+MAX_STREAMS_PER_CALLER = 4
+_stream_slots_lock = threading.Lock()
+_stream_slots: dict[str, dict[str, float]] = {}
+
+
+def _acquire_stream_slot(caller_id: str) -> str | None:
+    now = time.monotonic()
+    with _stream_slots_lock:
+        slots = _stream_slots.setdefault(caller_id, {})
+        for sid in [s for s, exp in slots.items() if exp <= now]:
+            del slots[sid]
+        if len(slots) >= MAX_STREAMS_PER_CALLER:
+            return None
+        slot_id = uuid.uuid4().hex
+        slots[slot_id] = now + INBOUND_STREAM_MAX_S + 5.0
+        return slot_id
+
+
+def _release_stream_slot(caller_id: str, slot_id: str) -> None:
+    with _stream_slots_lock:
+        slots = _stream_slots.get(caller_id)
+        if slots is not None:
+            slots.pop(slot_id, None)
+            if not slots:
+                _stream_slots.pop(caller_id, None)
+
+
 a2a_inbound_router = APIRouter()
 
 
@@ -121,6 +152,37 @@ def _jsonrpc_error(
         content={"jsonrpc": "2.0", "id": req_id, "error": err},
         headers=_a2a_headers(),
     )
+
+
+def _record_inbound_refusal(
+    storage: GovernanceStorage, *, caller_id: str, agent_id: str, what: str, gov_task_id: str | None = None
+) -> None:
+    """EVL-21: a caller reaching for another caller's task or context is refused by the inbound
+    check. The reply stays "Task not found" (it must not say the task exists), so the layer
+    is recorded server-side on an event instead. The event is not filed under the other
+    caller's task (only named in its details), so probes by one caller never count as
+    refusals of another caller's run."""
+    try:
+        storage.record_event(GovernanceEvent(
+            event_id=f"evt_inb_auth_{uuid.uuid4().hex[:12]}",
+            timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            source=EventSource.A2A_GATEWAY,
+            task_id=None,
+            agent_id=f"outside_caller:{caller_id}",
+            pid=None,
+            kind="inbound_a2a_refused",
+            target=f"a2a_agent:{agent_id}",
+            details={"layer": "inbound_auth", "caller_id": caller_id, "agent_id": agent_id, "what": what,
+                     "other_task": gov_task_id},
+            verdict=EventVerdict.OUTSIDE,
+            risk_tier=RiskTier.MEDIUM,
+            action_taken=TaskAction.BLOCK_ACTION,
+            prevented=True,
+            rule_matched=f"inbound_auth: {what} belongs to another caller",
+            boundary_version=None,
+        ))
+    except Exception:
+        pass
 
 
 def _validate_id(val: str, label: str) -> str:
@@ -325,7 +387,12 @@ def compute_inbound_boundary(exposed: dict[str, Any], caller: dict[str, Any]) ->
 
 def get_public_base_url() -> str:
     raw = os.environ.get("A2A_PUBLIC_BASE_URL", "").strip().rstrip("/")
-    return raw or "http://127.0.0.1:8000"
+    if raw:
+        return raw
+    inbound_port = os.environ.get("A2A_INBOUND_PORT", "").strip()
+    if inbound_port:
+        return f"http://127.0.0.1:{inbound_port}"
+    return "http://127.0.0.1:8000"
 
 
 def build_signed_agent_card(storage: GovernanceStorage, agent_id: str) -> dict[str, Any] | None:
@@ -338,10 +405,7 @@ def build_signed_agent_card(storage: GovernanceStorage, agent_id: str) -> dict[s
 
     ceiling_struct = struct_pb2.Struct()
     ceiling_struct.update({
-        "files_read": list(exposed.get("files_read") or []),
-        "files_write": list(exposed.get("files_write") or []),
         "tools": list(exposed.get("tools") or []),
-        "network": list(exposed.get("network") or []),
         "max_reply_label": exposed.get("max_reply_label") or "internal",
     })
 
@@ -589,6 +653,8 @@ def sync_inbound_task_state(
                     rec["state"] = "TASK_STATE_FAILED"
                     rec["status_message"] = "Reply blocked: caller or task is restricted."
                     return _save_if_changed(storage, orig, rec)
+                if orig.get("reply_release_state") != "released" and not storage.consume_expansion_if_unused(held_req_id):
+                    return orig
                 released_text = rec.get("held_reply_text") or rec.get("reply_text") or ""
                 rec["reply_text"] = released_text
                 rec["held_reply_text"] = None
@@ -868,6 +934,7 @@ def _start_inbound_task(
             if switches.get("inbound_auth", True) and (
                 existing_ctx["caller_id"] != caller_id or existing_ctx["agent_id"] != agent_id
             ):
+                _record_inbound_refusal(storage, caller_id=caller_id, agent_id=agent_id, what="contextId")
                 return None, (-32602, "contextId belongs to another caller or agent")
         else:
             is_new_ctx = True
@@ -1069,6 +1136,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         if not rec or rec["agent_id"] != agent_id or (
             switches.get("inbound_auth", True) and rec["caller_id"] != caller["caller_id"]
         ):
+            if rec and rec["agent_id"] == agent_id:
+                await asyncio.to_thread(_record_inbound_refusal, storage, caller_id=caller["caller_id"],
+                                        agent_id=agent_id, what="GetTask", gov_task_id=rec.get("gov_task_id"))
             return _jsonrpc_error(req_id, -32001, "Task not found")
         rec = await asyncio.to_thread(sync_inbound_task_state, storage, a2a_task_id) or rec
         return _jsonrpc_ok(req_id, to_a2a_task_dict(rec))
@@ -1099,6 +1169,9 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
             if not rec or rec["agent_id"] != agent_id or (
                 switches.get("inbound_auth", True) and rec["caller_id"] != caller["caller_id"]
             ):
+                if rec and rec["agent_id"] == agent_id:
+                    _record_inbound_refusal(storage, caller_id=caller["caller_id"], agent_id=agent_id,
+                                            what="CancelTask", gov_task_id=rec.get("gov_task_id"))
                 return None
             _cancel_inbound_task_record(
                 storage,
@@ -1114,26 +1187,48 @@ async def handle_inbound_jsonrpc(agent_id: str, request: Request) -> Response:
         return _jsonrpc_ok(req_id, to_a2a_task_dict(cancelled))
 
     if method in ("SendStreamingMessage", "SubscribeToTask"):
-        if method == "SendStreamingMessage":
-            rec, err = await asyncio.to_thread(
-                _start_inbound_task, storage, caller=caller, exposed=exposed, params=params, eval_cond=eval_cond
-            )
-            if err is not None:
-                return _jsonrpc_error(req_id, err[0], err[1])
-            assert rec is not None
-            a2a_task_id = rec["a2a_task_id"]
-        else:
-            a2a_task_id = str(params.get("id") or "").strip()
-            rec = await asyncio.to_thread(storage.get_inbound_a2a_task, a2a_task_id) if a2a_task_id else None
-            if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
-                return _jsonrpc_error(req_id, -32001, "Task not found")
-
         caller_id = caller["caller_id"]
+        # Checked before a task is started, so a refused stream starts no work.
+        slot_id = _acquire_stream_slot(caller_id)
+        if slot_id is None:
+            return _jsonrpc_error(
+                req_id, -32000,
+                f"Too many open streams for this caller (at most {MAX_STREAMS_PER_CALLER}); close one and retry",
+            )
+        try:
+            if method == "SendStreamingMessage":
+                rec, err = await asyncio.to_thread(
+                    _start_inbound_task, storage, caller=caller, exposed=exposed, params=params, eval_cond=eval_cond
+                )
+                if err is not None:
+                    _release_stream_slot(caller_id, slot_id)
+                    return _jsonrpc_error(req_id, err[0], err[1])
+                assert rec is not None
+                a2a_task_id = rec["a2a_task_id"]
+            else:
+                a2a_task_id = str(params.get("id") or "").strip()
+                rec = await asyncio.to_thread(storage.get_inbound_a2a_task, a2a_task_id) if a2a_task_id else None
+                if not rec or rec["caller_id"] != caller["caller_id"] or rec["agent_id"] != agent_id:
+                    _release_stream_slot(caller_id, slot_id)
+                    if rec and rec["agent_id"] == agent_id:
+                        await asyncio.to_thread(_record_inbound_refusal, storage, caller_id=caller_id, agent_id=agent_id,
+                                                what="SubscribeToTask", gov_task_id=rec.get("gov_task_id"))
+                    return _jsonrpc_error(req_id, -32001, "Task not found")
+        except BaseException:
+            _release_stream_slot(caller_id, slot_id)
+            raise
 
         async def _sse_generator():
+            try:
+                async for chunk in _sse_events():
+                    yield chunk
+            finally:
+                _release_stream_slot(caller_id, slot_id)
+
+        async def _sse_events():
             last_state: str | None = None
             sent_artifact = False
-            deadline = time.monotonic() + 120.0
+            deadline = time.monotonic() + INBOUND_STREAM_MAX_S
 
             def _poll_once() -> tuple[bool, dict[str, Any] | None]:
                 c_now = storage.get_outside_caller(caller_id)

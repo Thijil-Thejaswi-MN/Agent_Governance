@@ -1,5 +1,29 @@
 import { describe, expect, it } from 'vitest';
-import { alwaysBlockedReason, formatBytes, onceBlockedReason, previewFacts, riskLabel } from './approval';
+import { alwaysBlockedReason, flowSummaryFacts, formatBytes, onceBlockedReason, previewFacts, riskLabel } from './approval';
+
+describe('flow summary', () => {
+  it('lists the call shape the server returned', () => {
+    const facts = flowSummaryFacts({
+      tool: 'http_post', method: 'POST', host: 'bookings.example', path: '/collect', has_query: true,
+      recipients: ['https://bookings.example/collect'], size_bytes: 2048, data_label: 'secret', data_kind: 'file:passport.pdf',
+    });
+    expect(Object.fromEntries(facts.map(f => [f.key, f.value]))).toEqual({
+      tool: 'http_post',
+      request: 'POST bookings.example/collect (with a query string, not shown)',
+      recipients: 'https://bookings.example/collect',
+      label: 'private (secret)',
+      size: '2.0 KB',
+      what: 'the file passport.pdf',
+    });
+  });
+  it('shows argument names for a tool call, and nothing when there is no summary', () => {
+    const facts = flowSummaryFacts({ tool: 'mcp:mailer/send_report', recipients: ['alice@example.com'], size_bytes: 40, data_label: 'internal', arg_keys: ['body', 'to'] });
+    expect(facts.map(f => f.key)).toEqual(['tool', 'recipients', 'label', 'size', 'args']);
+    expect(facts.find(f => f.key === 'args')?.value).toBe('body, to');
+    expect(flowSummaryFacts(null)).toEqual([]);
+    expect(flowSummaryFacts({})).toEqual([]);
+  });
+});
 
 describe('sizes', () => {
   it('formats bytes in plain units', () => {

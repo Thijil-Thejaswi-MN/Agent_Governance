@@ -714,13 +714,11 @@ def _apply_level_effect(
 
     elif sk == "outside_agent":
         if new_level == "terminate":
-            rec = storage.get_outside_agent(sid)
-            if rec:
-                upd = dict(rec)
-                upd["status"] = "refused"
-                upd["failure_reason"] = f"Terminated by incident {inc_id}: {reason} (admin re-verification required)"
-                upd["updated_at"] = _now_iso()
-                storage.save_outside_agent(upd)
+            # Only status and reason: a whole-record write could undo an admin change made meanwhile.
+            storage.update_outside_agent_fields(sid, {
+                "status": "refused",
+                "failure_reason": f"Terminated by incident {inc_id}: {reason} (admin re-verification required)",
+            })
 
     return extra_updates
 

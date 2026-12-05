@@ -432,6 +432,11 @@ class GovernanceStorage:
                 cursor.execute("ALTER TABLE a2a_messages ADD COLUMN card_hash TEXT")
             except Exception:
                 pass
+            try:
+                # EVL-21: the governance layer that refused this message, set where it was refused.
+                cursor.execute("ALTER TABLE a2a_messages ADD COLUMN layer TEXT")
+            except Exception:
+                pass
 
             # 16. Outside A2A Agents Registry (admin-registered with pinned JWK anchors and ceilings)
             cursor.execute("""
@@ -1122,8 +1127,8 @@ class GovernanceStorage:
                                     message_id, root_task_id, parent_task_id, child_task_id,
                                     from_agent, to_agent, kind, fanout_group, reply_to,
                                     sent_at, text, verdict, reason, integrity, forwarded_from, contains_private,
-                                    confidentiality, transport, remote_task_id, card_hash
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    confidentiality, transport, remote_task_id, card_hash, layer
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(message_id) DO UPDATE SET
                                     child_task_id=coalesce(excluded.child_task_id, a2a_messages.child_task_id),
                                     verdict=excluded.verdict,
@@ -1133,7 +1138,8 @@ class GovernanceStorage:
                                     confidentiality=excluded.confidentiality,
                                     transport=coalesce(excluded.transport, a2a_messages.transport),
                                     remote_task_id=coalesce(excluded.remote_task_id, a2a_messages.remote_task_id),
-                                    card_hash=coalesce(excluded.card_hash, a2a_messages.card_hash)
+                                    card_hash=coalesce(excluded.card_hash, a2a_messages.card_hash),
+                                    layer=coalesce(excluded.layer, a2a_messages.layer)
                                 """,
                                 (
                                     m["message_id"],
@@ -1156,6 +1162,7 @@ class GovernanceStorage:
                                     m.get("transport") or "local",
                                     m.get("remote_task_id"),
                                     m.get("card_hash"),
+                                    m.get("layer"),
                                 ),
                             )
                         except Exception as exc:
@@ -1378,7 +1385,7 @@ class GovernanceStorage:
                     status=excluded.status,
                     resolved_at=coalesce(excluded.resolved_at, governance_expansions.resolved_at),
                     resolved_by=coalesce(excluded.resolved_by, governance_expansions.resolved_by),
-                    used_count=excluded.used_count,
+                    used_count=max(excluded.used_count, governance_expansions.used_count),
                     reason=coalesce(excluded.reason, governance_expansions.reason),
                     expires_at=coalesce(excluded.expires_at, governance_expansions.expires_at),
                     action_hash=coalesce(excluded.action_hash, governance_expansions.action_hash),
@@ -1466,6 +1473,26 @@ class GovernanceStorage:
             tid = row["task_id"] if row else None
             self._notify_boundary_change(tid)
             return int(row["used_count"]) if row else 1
+
+    def consume_expansion_if_unused(self, request_id: str) -> bool:
+        """Spends a single-use OK: one UPDATE that succeeds only while used_count is 0.
+
+        Returns True for the one caller that spent it. Two calls racing on the same OK cannot
+        both pass, because the check and the increment are one SQL statement (A2A-8)."""
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE governance_expansions SET used_count = used_count + 1 WHERE request_id = ? AND used_count = 0",
+                (request_id,),
+            )
+            conn.commit()
+            changed = (cur.rowcount or 0) > 0
+            if changed:
+                row = conn.execute(
+                    "SELECT task_id FROM governance_expansions WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                self._notify_boundary_change(row["task_id"] if row else None)
+            return changed
 
     def _row_to_expansion(self, r: sqlite3.Row) -> ExpansionRequest:
         return ExpansionRequest(
@@ -2024,6 +2051,9 @@ class GovernanceStorage:
                     "remote_task_id": r["remote_task_id"] if "remote_task_id" in r.keys() else None,
                     "card_hash": r["card_hash"] if "card_hash" in r.keys() else None,
                 })
+                # Only when set, so receipts of messages without a layer hash as before.
+                if "layer" in r.keys() and r["layer"]:
+                    out[-1]["layer"] = r["layer"]
             return out
 
     def get_a2a_message(self, message_id: str) -> dict[str, Any] | None:
@@ -2174,6 +2204,52 @@ class GovernanceStorage:
         with self.get_connection() as conn:
             rows = conn.execute(query).fetchall()
             return [self._row_to_outside_agent(r) for r in rows]
+
+    _OUTSIDE_AGENT_FIELD_COLUMNS: dict[str, tuple[str, bool]] = {
+        "name": ("name", False),
+        "description": ("description", False),
+        "interface_url": ("interface_url", False),
+        "card": ("card_json", True),
+        "card_hash": ("card_hash", False),
+        "card_kid": ("card_kid", False),
+        "card_skills": ("card_skills_json", True),
+        "extra_skills": ("extra_skills_json", True),
+        "status": ("status", False),
+        "failure_reason": ("failure_reason", False),
+        "verified_at": ("verified_at", False),
+    }
+
+    def update_outside_agent_fields(self, agent_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """Updates only the given fields of an outside agent record (A2A-6).
+
+        A call or re-verification that ran for a while must not write back its old copy of the
+        whole record: that would clear an admin's "disabled" flag set in the meantime. The
+        disabled flag, the admin's ceilings and the trust anchor are never touched here, and while
+        the agent is disabled its status and reason stay as the admin set them."""
+        sets: list[str] = []
+        params: list[Any] = []
+        for key, val in fields.items():
+            if key not in self._OUTSIDE_AGENT_FIELD_COLUMNS:
+                raise ValueError(f"update_outside_agent_fields: field '{key}' cannot be updated here")
+            col, is_json = self._OUTSIDE_AGENT_FIELD_COLUMNS[key]
+            if is_json:
+                val = json.dumps(val) if val is not None else (None if col == "card_json" else "[]")
+            if col in ("status", "failure_reason"):
+                sets.append(f"{col} = CASE WHEN disabled = 1 THEN {col} ELSE ? END")
+            else:
+                sets.append(f"{col} = ?")
+            params.append(val)
+        sets.append("updated_at = ?")
+        params.append(datetime.datetime.now(datetime.timezone.utc).isoformat())
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                f"UPDATE outside_agents SET {', '.join(sets)} WHERE agent_id = ?",
+                (*params, agent_id),
+            )
+            conn.commit()
+            if not cur.rowcount:
+                return None
+        return self.get_outside_agent(agent_id)
 
     def set_outside_agent_disabled(
         self, agent_id: str, disabled: bool = True, reason: str | None = None

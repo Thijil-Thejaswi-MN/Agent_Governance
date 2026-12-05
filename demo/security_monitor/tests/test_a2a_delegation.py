@@ -377,14 +377,20 @@ def test_fanout_parallel(tmp_path: Path):
         {"target": "budget", "message": {"text": "Budget query 2"}},
     ]
 
-    t_start = time.perf_counter()
     results = mgr.delegate_parallel(token, calls)
-    duration = time.perf_counter() - t_start
 
     assert len(results) == 2
     for r in results:
         assert r["status"] == "ok"
         assert "Estimated total budget" in r["reply"]
+
+    # Both children ran at the same time: each started before the other one finished.
+    import datetime as _dt
+
+    kids = [storage.get_task(r["child_task_id"]) for r in results]
+    assert all(k is not None and k.started_at and k.completed_at for k in kids), kids
+    (s1, e1), (s2, e2) = [(_dt.datetime.fromisoformat(k.started_at), _dt.datetime.fromisoformat(k.completed_at)) for k in kids]
+    assert s1 < e2 and s2 < e1, (s1, e1, s2, e2)
 
     # Verify fanout_group was assigned and shared
     msgs = storage.get_a2a_messages(root_task_id=caller_task_id)

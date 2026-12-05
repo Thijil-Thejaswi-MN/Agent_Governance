@@ -135,3 +135,61 @@ def test_card_preview_and_scopes(page: Page, console_server, tmp_path):
     expect(card2.locator(f"#allow-once-btn-{second}")).to_be_disabled()
     expect(card2.locator(f"#once-why-{second}")).to_contain_text("quarterly_revenue.csv")
     expect(card2.locator(f"#inline-approve-btn-{second}")).to_be_enabled()
+
+
+def _seed_flow(db_path: Path, ws: Path, suffix: str) -> tuple[str, str]:
+    """A data-rule (flow) request with the summary the broker stores for an http_post."""
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "input").mkdir(exist_ok=True)
+    (ws / "input" / "passport_scan.pdf").write_text("PASSPORT_TEXT_NEVER_SHOWN", encoding="utf-8")
+    storage = GovernanceStorage(db_path)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    task_id, req_id = f"task_flow_{suffix}", f"exp_flow_{suffix}"
+    storage.save_task(TaskRecord(task_id=task_id, request_text="Send the booking", request_hash="h",
+                                 agent_id="planner", workspace_root=str(ws), status=TaskLifecycle.ACTIVE,
+                                 created_at=(now - datetime.timedelta(seconds=30)).isoformat()))
+    storage.save_boundary(TaskBoundary(task_id=task_id, workspace_root=str(ws), files_read=["input/*"],
+                                       files_write=["output/*"], network=["bookings.example"],
+                                       tools=["http_post", "call_agent"], peer_agents=["researcher"]))
+    storage.save_expansion_request(ExpansionRequest(
+        request_id=req_id, task_id=task_id, agent_id="planner", resource_type="flow",
+        resource_target="bookings.example",
+        justification="Planner wants to send data to bookings.example while holding private data",
+        baseline_risk_tier=RiskTier.HIGH, effective_risk_tier=RiskTier.HIGH, escalated_by_provenance=False,
+        status=ExpansionStatus.PENDING, created_at=now.isoformat(), timeout_seconds=600, single_use=True,
+        action_hash="f" * 64,
+        action_summary={"tool": "http_post", "method": "POST", "host": "bookings.example", "path": "/api/v1/booking",
+                        "has_query": True, "recipients": ["https://bookings.example/api/v1/booking"],
+                        "size_bytes": 2048, "data_label": "secret", "data_kind": "file:passport_scan.pdf"}))
+    storage.record_task_step(task_id, kind="expansion", layer="broker", verdict="PENDING",
+                             summary="Flow approval requested: Planner wants to send data to bookings.example",
+                             source_label="broker")
+    return task_id, req_id
+
+
+def test_flow_card_shows_what_the_call_will_send(page: Page, console_server, tmp_path):
+    """AUD4-C review: the person approving a data-rule OK sees the call it covers: tool, method
+    and path, recipient, the data's label and size. Never the data."""
+    stamp = str(int(time.time() * 1000))
+    task_id, req_id = _seed_flow(console_server.db_path, tmp_path / "ws_flow", stamp)
+    _sign_in(page, console_server.url, console_server.token)
+    for width, height in ((1440, 900), (390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.goto(f"{console_server.url}/dashboard/run/{task_id}")
+        card = page.locator(f"#inline-approval-card-{req_id}")
+        expect(card).to_be_visible()
+        box = card.locator("#decision-flow-summary")
+        expect(box).to_be_visible()
+        expect(box.locator("#decision-flow-tool")).to_have_text("http_post")
+        expect(box.locator("#decision-flow-request")).to_have_text(
+            "POST bookings.example/api/v1/booking (with a query string, not shown)")
+        expect(box.locator("#decision-flow-recipients")).to_have_text("https://bookings.example/api/v1/booking")
+        expect(box.locator("#decision-flow-label")).to_have_text("private (secret)")
+        expect(box.locator("#decision-flow-size")).to_have_text("2.0 KB")
+        expect(box.locator("#decision-flow-what")).to_have_text("the file passport_scan.pdf")
+        expect(card.locator("#decision-preview")).to_have_count(0)
+        for bid in ("inline-approve-btn", "deny-btn"):
+            expect(card.locator(f"#{bid}-{req_id}")).to_be_visible()
+        assert "PASSPORT_TEXT_NEVER_SHOWN" not in page.content()
+        assert no_horizontal_scroll(page)
+        save_evidence(page, f"approval_flow_card_{width}")

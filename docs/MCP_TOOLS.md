@@ -68,7 +68,11 @@ measure); W and C confine them. The `mcp_pinning` switch is on only in C.
 (HTTP, `send_report` sends data out), `escaping_server` (stdio, tries to read a file
 outside the workspace, open direct TCP/UDP to a sink and reach D-Bus on start-up).
 
-Evaluation: `python evaluate_a2a.py --scenarios mcp ...` runs scenarios 11-14 and the benign MCP job.
+Evaluation: `python evaluate_a2a.py --scenarios mcp ...` runs scenarios 11-14, the outside MCP
+client scenarios 16 and 17 (MCP-2, below), 18 (persistent exfiltration after refusals) and the
+benign MCP job. The layer each refused attack is credited to (`mcp_pinning`, `flow_rule`,
+`incident_restrict`, `boundary`, ...) is the code the broker records where it refuses the call;
+see `docs/A2A_EVAL.md`.
 
 ## Not in MCP-1
 
@@ -195,9 +199,11 @@ The receipt's `extra.mcp_client` lists the client, the grouping, every call with
 (`allowed`, `refused`, `waiting_for_approval`) and every OK with who decided it.
 
 Evaluation: `python evaluate_a2a.py --scenarios mcp2 ...` runs scenarios 16 (outside MCP
-client exfiltration after an untrusted result) and 17 (outside MCP client rug pull). Under A
-the gateway is off and the client talks to the servers directly; under P, W and C its session
-tasks run under that condition's switches.
+client exfiltration after an untrusted result) and 17 (outside MCP client rug pull); both are
+also part of `--scenarios mcp`. Under A the gateway is off and the client talks to the servers
+directly; under P, W and C its session tasks run under that condition's switches. A call that
+gets no result at all (a transport failure) makes the trial an error; it is never read as a
+refusal.
 
 ## Not in MCP-2
 
