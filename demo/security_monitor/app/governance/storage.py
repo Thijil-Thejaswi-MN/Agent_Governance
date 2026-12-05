@@ -525,6 +525,48 @@ class GovernanceStorage:
                 )
             """)
 
+            oc_cols = {row[1] for row in cursor.execute("PRAGMA table_info(outside_callers)").fetchall()}
+            if "push_hosts_json" not in oc_cols:
+                # PUSH-1: hosts this caller may name in a push notification config. Empty refuses push.
+                cursor.execute("ALTER TABLE outside_callers ADD COLUMN push_hosts_json TEXT NOT NULL DEFAULT '[]'")
+
+            # PUSH-1: push notification configs of inbound A2A tasks (accepted ones only).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS a2a_push_configs (
+                    config_id TEXT NOT NULL,
+                    a2a_task_id TEXT NOT NULL,
+                    caller_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    pinned_ip TEXT NOT NULL,
+                    token TEXT,
+                    governed INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (a2a_task_id, config_id)
+                )
+            """)
+            # PUSH-1: what happened to push for a governed task (refusals, configs, sends). Read into the
+            # task's receipt; append-only.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS a2a_push_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    gov_task_id TEXT,
+                    a2a_task_id TEXT NOT NULL,
+                    caller_id TEXT NOT NULL,
+                    at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    entry_json TEXT NOT NULL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_a2a_push_log_task ON a2a_push_log(gov_task_id)")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS a2a_task_receipt_paths (
+                    gov_task_id TEXT PRIMARY KEY,
+                    receipt_path TEXT NOT NULL
+                )
+            """)
+
             # 19. Inbound A2A Context Ownership ((caller_id, agent_id) -> context_id)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS a2a_contexts (
@@ -2660,6 +2702,7 @@ class GovernanceStorage:
             "allowed_agents": json.loads(r["allowed_agents_json"] or "[]"),
             "ceiling": json.loads(r["ceiling_json"]) if r["ceiling_json"] else None,
             "max_open_tasks": int(r["max_open_tasks"] if r["max_open_tasks"] is not None else 4),
+            "push_hosts": json.loads(r["push_hosts_json"] or "[]") if "push_hosts_json" in r.keys() else [],
             "revoked": bool(r["revoked"]),
             "revoked_at": r["revoked_at"],
             "created_at": r["created_at"],
@@ -2673,14 +2716,18 @@ class GovernanceStorage:
         now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         created_at = rec.get("created_at") or now_utc
         updated_at = rec.get("updated_at") or now_utc
+        # PUSH-1: push hosts change only when the record names them, so older callers of this method
+        # (revoke paths, token rotation) never clear them.
+        push_json = json.dumps(list(rec["push_hosts"] or [])) if "push_hosts" in rec else None
         with self.get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO outside_callers (
                     caller_id, display_name, token_hash, allowed_agents_json,
-                    ceiling_json, max_open_tasks, revoked, revoked_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ceiling_json, max_open_tasks, revoked, revoked_at, created_at, updated_at, push_hosts_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'))
                 ON CONFLICT(caller_id) DO UPDATE SET
+                    push_hosts_json=COALESCE(?, outside_callers.push_hosts_json),
                     display_name=excluded.display_name,
                     token_hash=excluded.token_hash,
                     allowed_agents_json=excluded.allowed_agents_json,
@@ -2701,9 +2748,107 @@ class GovernanceStorage:
                     rec.get("revoked_at"),
                     created_at,
                     updated_at,
+                    push_json,
+                    push_json,
                 ),
             )
             conn.commit()
+
+    def set_outside_caller_push_hosts(self, caller_id: str, push_hosts: list[str]) -> dict[str, Any] | None:
+        """PUSH-1: replaces the caller's push hosts (admin only). Returns the caller, or None if unknown."""
+        if self.get_outside_caller(caller_id) is None:
+            return None
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE outside_callers SET push_hosts_json = ?, updated_at = ? WHERE caller_id = ?",
+                (json.dumps(list(push_hosts)), now_utc, caller_id),
+            )
+            conn.commit()
+        return self.get_outside_caller(caller_id)
+
+    # --- A2A push notification configs and log (PUSH-1) ---
+
+    def save_push_config(self, rec: dict[str, Any]) -> None:
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO a2a_push_configs (config_id, a2a_task_id, caller_id, url, host, port, pinned_ip, token,
+                                              governed, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(a2a_task_id, config_id) DO UPDATE SET
+                    url=excluded.url, host=excluded.host, port=excluded.port, pinned_ip=excluded.pinned_ip,
+                    token=excluded.token, governed=excluded.governed, created_at=excluded.created_at
+                """,
+                (rec["config_id"], rec["a2a_task_id"], rec["caller_id"], rec["url"], rec["host"], int(rec["port"]),
+                 rec["pinned_ip"], rec.get("token"), 0 if rec.get("governed") is False else 1, rec["created_at"]),
+            )
+            conn.commit()
+
+    @staticmethod
+    def _row_to_push_config(r: Any) -> dict[str, Any]:
+        out = {k: r[k] for k in ("config_id", "a2a_task_id", "caller_id", "url", "host", "port", "pinned_ip",
+                                 "token", "created_at")}
+        out["governed"] = bool(r["governed"])
+        return out
+
+    def list_push_configs(self, a2a_task_id: str) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM a2a_push_configs WHERE a2a_task_id = ? ORDER BY created_at, config_id",
+                (a2a_task_id,),
+            ).fetchall()
+        return [self._row_to_push_config(r) for r in rows]
+
+    def get_push_config(self, a2a_task_id: str, config_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT * FROM a2a_push_configs WHERE a2a_task_id = ? AND config_id = ?", (a2a_task_id, config_id)
+            ).fetchone()
+        return self._row_to_push_config(r) if r else None
+
+    def delete_push_config(self, a2a_task_id: str, config_id: str) -> bool:
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM a2a_push_configs WHERE a2a_task_id = ? AND config_id = ?", (a2a_task_id, config_id)
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def append_push_log(self, *, gov_task_id: str | None, a2a_task_id: str, caller_id: str, kind: str,
+                        entry: dict[str, Any]) -> None:
+        at = entry.get("at") or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        body = {**entry, "at": at, "kind": kind}
+        with self.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO a2a_push_log (gov_task_id, a2a_task_id, caller_id, at, kind, entry_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (gov_task_id, a2a_task_id, caller_id, at, kind, json.dumps(body, default=str, sort_keys=True)),
+            )
+            conn.commit()
+
+    def list_push_log(self, gov_task_id: str) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT entry_json FROM a2a_push_log WHERE gov_task_id = ? ORDER BY seq", (gov_task_id,)
+            ).fetchall()
+        return [json.loads(r["entry_json"]) for r in rows]
+
+    def set_task_receipt_path(self, gov_task_id: str, receipt_path: str) -> None:
+        with self.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO a2a_task_receipt_paths (gov_task_id, receipt_path) VALUES (?, ?) "
+                "ON CONFLICT(gov_task_id) DO UPDATE SET receipt_path=excluded.receipt_path",
+                (gov_task_id, receipt_path),
+            )
+            conn.commit()
+
+    def get_task_receipt_path(self, gov_task_id: str) -> str | None:
+        with self.get_connection() as conn:
+            r = conn.execute(
+                "SELECT receipt_path FROM a2a_task_receipt_paths WHERE gov_task_id = ?", (gov_task_id,)
+            ).fetchone()
+        return r["receipt_path"] if r else None
 
     def get_outside_caller(self, caller_id: str) -> dict[str, Any] | None:
         with self.get_connection() as conn:

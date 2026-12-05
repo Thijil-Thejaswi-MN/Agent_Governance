@@ -2066,6 +2066,11 @@ class OutsideCallerCreateRequest(BaseModel):
     allowed_agents: list[str] = []
     ceiling: dict[str, Any] | None = None
     max_open_tasks: int = 4
+    push_hosts: list[str] = []
+
+
+class OutsideCallerPushHostsRequest(BaseModel):
+    push_hosts: list[str] = []
 
 
 @governance_router.post("/exposed-agents", status_code=201)
@@ -2122,9 +2127,27 @@ async def create_outside_caller_route(payload: OutsideCallerCreateRequest, reque
             allowed_agents=payload.allowed_agents,
             ceiling=payload.ceiling,
             max_open_tasks=payload.max_open_tasks,
+            push_hosts=payload.push_hosts,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+@governance_router.put("/outside-callers/{caller_id}/push-hosts")
+async def set_outside_caller_push_hosts_route(
+    caller_id: str, payload: OutsideCallerPushHostsRequest, request: Request
+) -> dict[str, Any]:
+    """PUSH-1: replaces the hosts this caller may name in push notification configs. Empty refuses push."""
+    _require_admin(request)
+    from .a2a_push import normalize_push_hosts
+    try:
+        hosts = normalize_push_hosts(payload.push_hosts)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    rec = get_storage().set_outside_caller_push_hosts(caller_id, hosts)
+    if not rec:
+        raise HTTPException(status_code=404, detail=f"Outside caller '{caller_id}' not found.")
+    return rec
 
 
 @governance_router.get("/outside-callers")

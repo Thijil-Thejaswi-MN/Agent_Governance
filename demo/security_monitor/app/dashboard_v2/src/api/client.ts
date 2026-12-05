@@ -247,6 +247,11 @@ export const api = {
   getInventory: () => request<AgentInventoryItem[]>(`${API_BASE}/inventory`),
   getExposedAgents: () => request<import('../types').ExposedAgentRecord[]>(`${API_BASE}/exposed-agents`),
   getOutsideCallers: () => request<import('../types').OutsideCallerRecord[]>(`${API_BASE}/outside-callers`),
+  setOutsideCallerPushHosts: (callerId: string, pushHosts: string[]) =>
+    request<import('../types').OutsideCallerRecord>(
+      `${API_BASE}/outside-callers/${encodeURIComponent(callerId)}/push-hosts`,
+      { method: 'PUT', body: JSON.stringify({ push_hosts: pushHosts }) },
+    ),
   getTaskMcpCalls: (taskId: string) =>
     request<import('../types').McpCallRow[]>(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/mcp-calls`),
   approveMcpTools: (

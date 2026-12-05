@@ -165,3 +165,53 @@ def test_shop_inbound_demo_and_held_reply_playwright(page: Page, inbound_console
     expect(page.locator("button:has-text('Deny')").first).to_be_visible(timeout=10000)
     release_btn.click()
     expect(page.locator("#outside-agents-strip")).to_contain_text("TASK_STATE_COMPLETED", timeout=15000)
+
+
+def test_outside_caller_push_hosts_field_playwright(page: Page, inbound_console_server):
+    """PUSH-1: an admin sets an outside caller's push hosts on its card, at 1440 and 390 px."""
+    console_server = inbound_console_server
+    admin_hdr = {"X-Operator-Token": console_server.token}
+    httpx.post(
+        f"{console_server.url}/api/governance/exposed-agents",
+        json={"agent_id": "shop_agent", "files_read": ["input/catalog.csv"], "files_write": ["output/*"],
+              "tools": ["read_file", "write_file"], "network": [], "max_reply_label": "internal"},
+        headers=admin_hdr, timeout=10.0,
+    ).raise_for_status()
+    httpx.post(
+        f"{console_server.url}/api/governance/outside-callers",
+        json={"caller_id": "hook_caller", "display_name": "Hook Caller", "allowed_agents": ["shop_agent"]},
+        headers=admin_hdr, timeout=10.0,
+    ).raise_for_status()
+    shot_dir = Path(os.path.expanduser("~/ag_scratch/push1_shots"))
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    sign_in(page, console_server)
+    for width, height in ((1440, 900), (390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        page.goto(f"{console_server.url}/dashboard/inventory")
+        form = page.locator('[data-push-hosts-form="hook_caller"]')
+        expect(form).to_be_visible(timeout=15000)
+        field = page.locator("#push-hosts-hook_caller")
+        expect(page.locator('label[for="push-hosts-hook_caller"]')).to_have_text("Push hosts")
+        expect(field).to_have_attribute("aria-describedby", "push-hosts-hint-hook_caller")
+        expect(form).to_contain_text("Leave empty to refuse push notifications.")
+
+        # A wildcard is refused by the server, and the field says so.
+        field.fill("*.example.com")
+        page.locator("#push-hosts-save-hook_caller").click()
+        expect(form.locator('[role="alert"]')).to_be_visible(timeout=10000)
+
+        hosts = "hooks.example.com" if width == 1440 else "hooks.example.com, hooks.example.com:8443"
+        field.fill(hosts)
+        page.locator("#push-hosts-save-hook_caller").click()
+        expect(form.locator('[role="status"]')).to_contain_text(f"Saved: {hosts}", timeout=10000)
+        callers = httpx.get(f"{console_server.url}/api/governance/outside-callers", headers=admin_hdr,
+                            timeout=10.0).json()
+        saved = next(c for c in callers if c["caller_id"] == "hook_caller")["push_hosts"]
+        assert ", ".join(saved) == hosts
+
+        text = visible_text_outside_details(page)
+        assert banned_words_in(text, NEVER_SAY + ["signed", "securely", "complete"]) == [], text
+        assert no_horizontal_scroll(page)
+        page.locator('[data-outside-caller-card="hook_caller"]').scroll_into_view_if_needed()
+        page.screenshot(path=str(shot_dir / f"push_hosts_{width}.png"), full_page=False)

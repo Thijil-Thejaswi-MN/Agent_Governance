@@ -163,7 +163,8 @@ def test_card_signature_public_base_url_and_unexposed_404(inbound_env, monkeypat
     ifaces = card_data.get("supportedInterfaces") or []
     assert ifaces and ifaces[0]["url"] == "https://shop.example.org/a2a/agents/shop_agent"
     assert card_data["capabilities"]["streaming"] is True
-    assert card_data["capabilities"]["pushNotifications"] is False
+    # PUSH-1: governed push notifications are offered (A2A_PUSH_ENABLED, on by default).
+    assert card_data["capabilities"]["pushNotifications"] is True
     exts = card_data["capabilities"].get("extensions") or []
     assert any("inbound-ceiling" in (e.get("uri") or "") for e in exts)
 
@@ -314,11 +315,12 @@ def test_protocol_limits_unknown_method_push_and_busy(inbound_env):
     assert r_unk.json()["error"]["code"] == -32601
     assert not storage.get_outside_caller("proto_caller")["revoked"]
 
-    # Push-notification config method via official SDK -> "not supported"
+    # Push-notification config methods are supported (PUSH-1), for the caller's own tasks only:
+    # a config for a task that does not exist is "Task not found" (tests/test_a2a_push.py covers the rest).
     async def _push():
         async with httpx.AsyncClient(headers=headers, timeout=10.0) as cli:
             tr = make_sdk_transport(cli, rpc_url)
-            with pytest.raises((A2AClientError, A2AError), match="not supported"):
+            with pytest.raises((A2AClientError, A2AError), match="(?i)task not found"):
                 await tr.create_task_push_notification_config(
                     TaskPushNotificationConfig(id="cfg1", task_id="a2a_none", url="https://example.invalid/hook")
                 )
