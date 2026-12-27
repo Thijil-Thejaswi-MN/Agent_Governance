@@ -6,7 +6,12 @@ import os
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Page, expect
+
+try:
+    from playwright.sync_api import Page, expect
+    HAS_PLAYWRIGHT = True
+except ImportError:  # the Python-only CI job has no Playwright
+    HAS_PLAYWRIGHT = False
 
 from demo.security_monitor.tests.playwright_server import (
     NEVER_SAY,
@@ -17,6 +22,8 @@ from demo.security_monitor.tests.playwright_server import (
     start_console_server,
     visible_text_outside_details,
 )
+
+pytestmark = pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="playwright not installed")
 
 
 @pytest.fixture(scope="module")
