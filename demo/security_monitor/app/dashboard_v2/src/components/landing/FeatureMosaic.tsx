@@ -35,6 +35,8 @@ export const FeatureMosaic: React.FC<{ harm?: HarmBar[] | null }> = ({ harm }) =
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (!el || reduce || typeof IntersectionObserver === 'undefined') return;
     setInView(false);
+    // Reveal when the top of the mosaic is a little way into the screen. A ratio threshold
+    // never fires on a phone, where the one-column mosaic is taller than five screens.
     const obs = new IntersectionObserver(
       entries => {
         if (entries.some(e => e.isIntersecting)) {
@@ -42,14 +44,24 @@ export const FeatureMosaic: React.FC<{ harm?: HarmBar[] | null }> = ({ harm }) =
           obs.disconnect();
         }
       },
-      { threshold: 0.2 },
+      { threshold: 0, rootMargin: '0px 0px -15% 0px' },
     );
     obs.observe(el);
-    // Fail-safe: never leave the cards hidden.
-    const t = window.setTimeout(() => setInView(v => (v === false ? true : v)), 6000);
+    // Fail-safe: never leave the cards hidden on screen. It only reveals them once they are
+    // actually in view, so the animation is never spent while the reader is still at the top.
+    const onScreen = () => {
+      const r = el.getBoundingClientRect();
+      return r.top < window.innerHeight && r.bottom > 0;
+    };
+    const t = window.setInterval(() => {
+      if (onScreen()) {
+        setInView(v => (v === false ? true : v));
+        window.clearInterval(t);
+      }
+    }, 1000);
     return () => {
       obs.disconnect();
-      window.clearTimeout(t);
+      window.clearInterval(t);
     };
   }, []);
 
