@@ -360,15 +360,21 @@ export const api = {
     request<{ task_id: string; files: RunOutputFile[] }>(`${API_BASE}/run/${taskId}/output`),
   getRunStreamUrl: (taskId: string) => `${API_BASE}/run/${taskId}/stream`,
   getNodes: () =>
-    request<{ nodes: import('../types').GovernanceNode[]; tls_fingerprint: string; node_port?: string | null }>(
-      `${API_BASE}/nodes`
-    ),
+    request<{
+      nodes: import('../types').GovernanceNode[];
+      tls_fingerprint: string;
+      org_key_id?: string;
+      org_key_sha256?: string;
+      node_port?: string | null;
+    }>(`${API_BASE}/nodes`),
   createNode: (name: string) =>
     request<{
       node: import('../types').GovernanceNode;
       code: string;
       expires_at: string;
       tls_fingerprint: string;
+      org_key_id?: string;
+      org_key_sha256?: string;
       enroll_command: string;
     }>(`${API_BASE}/nodes`, {
       method: 'POST',

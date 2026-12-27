@@ -12,17 +12,18 @@ A **node** is a separate Linux machine running `demo.security_monitor.node_agent
 ## Enrolment Steps
 
 1. Start the console with `NODE_PORT` set (e.g. `NODE_PORT=8443`). By default it binds to `127.0.0.1`; set `NODE_BIND=0.0.0.0` (or a VPN/tunnel interface IP) when running a second machine.
-2. In the console **Nodes** page (`/nodes`, admin only), click **Add node**, enter a display name, and copy the one-time enrolment code (valid 15 minutes, single use) and the console's SHA-256 TLS fingerprint.
+2. In the console **Nodes** page (`/nodes`, admin only), click **Add node**, enter a display name, and copy the one-time enrolment code (valid 15 minutes, single use), the console's SHA-256 TLS fingerprint, and the org signing key's SHA-256 hash.
 3. On the node machine, run:
 
 ```bash
 python -m demo.security_monitor.node_agent enroll \
   --console https://<console-host>:<node-port> \
   --code <one-time-code> \
-  --pin <sha256-tls-fingerprint>
+  --pin <sha256-tls-fingerprint> \
+  --org-key <sha256-org-public-key>
 ```
 
-This creates an Ed25519 key pair in `~/.ag_node/node_key.pem` (`0700` directory, `0600` key file; the private key never leaves the node), verifies the console's TLS certificate against `--pin`, registers the public key, and pins the node id and org public keys in `~/.ag_node/config.json`.
+This creates an Ed25519 key pair in `~/.ag_node/node_key.pem` (`0700` directory, `0600` key file; the private key never leaves the node), verifies the console's TLS certificate against `--pin` and saves that PEM to `~/.ag_node/console_cert.pem` (`0600`) for `CERT_REQUIRED` pinning on every connection (including enrolment and reconnects), checks that the returned `org_public_keys` include `--org-key`, and pins the node id and org public keys in `~/.ag_node/config.json`.
 
 4. Start the node agent:
 

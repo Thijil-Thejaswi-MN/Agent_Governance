@@ -358,12 +358,16 @@ async def node_poll(request: Request) -> JSONResponse:
                 if not lst:
                     _POLL_WAITERS.pop(node_id, None)
 
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    exp_dt = now_dt + datetime.timedelta(minutes=2)
     signed_cmds = [
         sign_console_envelope({
             "command_id": c["command_id"],
             "node_id": c["node_id"],
             "kind": c["kind"],
             "payload": c["payload"],
+            "issued_at": now_dt.isoformat(),
+            "expires_at": exp_dt.isoformat(),
             "created_at": c["created_at"],
         })
         for c in cmds

@@ -69,10 +69,18 @@ def _wait_tls_up(port: int, *, timeout: float = 15.0) -> None:
 
 
 class _ConsoleProc:
-    def __init__(self, tmp_path: Path, *, hb_timeout_s: float = 10.0, with_inbound: bool = False) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        hb_timeout_s: float = 10.0,
+        with_inbound: bool = False,
+        main_port: int | None = None,
+        node_port: int | None = None,
+    ) -> None:
         self.tmp_path = tmp_path
-        self.main_port = _free_port()
-        self.node_port = _free_port()
+        self.main_port = main_port or _free_port()
+        self.node_port = node_port or _free_port()
         self.inbound_port = _free_port() if with_inbound else None
         self.keys_dir = tmp_path / "console_keys"
         self.receipts_dir = tmp_path / "console_receipts"
@@ -148,6 +156,7 @@ def _create_node_and_enroll(
     node_id = data["node"]["node_id"]
     code = data["code"]
     pin = data["tls_fingerprint"]
+    org_key = data["org_key_sha256"]
 
     res = subprocess.run(
         [
@@ -155,6 +164,7 @@ def _create_node_and_enroll(
             "--console", console.node_url,
             "--code", code,
             "--pin", pin,
+            "--org-key", org_key,
             "--state-dir", str(node_state),
         ],
         cwd=str(REPO_ROOT),
@@ -224,19 +234,23 @@ def test_node1_enrolment_once_expired_wrong_pin_and_key_perms(tmp_path: Path) ->
         n1_dir = tmp_path / "node1"
         node_id, code, pin = _create_node_and_enroll(console, n1_dir, "worker-enr")
 
-        # Private key file is 0600 and never stored on console
+        # Private key file and pinned console_cert.pem are 0600 and private key never stored on console
         key_path = n1_dir / "node_key.pem"
         assert (key_path.stat().st_mode & 0o777) == 0o600
+        cert_path = n1_dir / "console_cert.pem"
+        assert cert_path.is_file()
+        assert (cert_path.stat().st_mode & 0o777) == 0o600
         priv_text = key_path.read_text(encoding="utf-8")
         nodes_res = httpx.get(f"{console.base_url}/api/governance/nodes", headers=ADMIN_HDR, trust_env=False).json()
         assert priv_text not in json.dumps(nodes_res)
         assert any(n["node_id"] == node_id and n["status"] == "online" for n in nodes_res["nodes"])
+        org_key = nodes_res["org_key_sha256"]
 
         # Reused code is refused
         r_reuse = subprocess.run(
             [
                 sys.executable, "-m", "demo.security_monitor.node_agent", "enroll",
-                "--console", console.node_url, "--code", code, "--pin", pin,
+                "--console", console.node_url, "--code", code, "--pin", pin, "--org-key", org_key,
                 "--state-dir", str(tmp_path / "node_reuse"),
             ],
             cwd=str(REPO_ROOT),
@@ -250,7 +264,7 @@ def test_node1_enrolment_once_expired_wrong_pin_and_key_perms(tmp_path: Path) ->
         r_pin = subprocess.run(
             [
                 sys.executable, "-m", "demo.security_monitor.node_agent", "enroll",
-                "--console", console.node_url, "--code", r2["code"], "--pin", "00" * 32,
+                "--console", console.node_url, "--code", r2["code"], "--pin", "00" * 32, "--org-key", org_key,
                 "--state-dir", str(tmp_path / "node_badpin"),
             ],
             cwd=str(REPO_ROOT),
@@ -258,6 +272,22 @@ def test_node1_enrolment_once_expired_wrong_pin_and_key_perms(tmp_path: Path) ->
             capture_output=True, text=True, timeout=15,
         )
         assert r_pin.returncode != 0
+
+        # Wrong --org-key fails and writes nothing to config.json
+        r3 = httpx.post(f"{console.base_url}/api/governance/nodes", json={"name": "worker-badorg"}, headers=ADMIN_HDR, trust_env=False).json()
+        bad_org_dir = tmp_path / "node_badorg"
+        r_org = subprocess.run(
+            [
+                sys.executable, "-m", "demo.security_monitor.node_agent", "enroll",
+                "--console", console.node_url, "--code", r3["code"], "--pin", pin, "--org-key", "ff" * 32,
+                "--state-dir", str(bad_org_dir),
+            ],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True, text=True, timeout=15,
+        )
+        assert r_org.returncode != 0
+        assert not (bad_org_dir / "config.json").exists()
 
         # Expired code is refused
         st = GovernanceStorage(db_path=str(console.db_path))
@@ -271,7 +301,7 @@ def test_node1_enrolment_once_expired_wrong_pin_and_key_perms(tmp_path: Path) ->
         r_exp = subprocess.run(
             [
                 sys.executable, "-m", "demo.security_monitor.node_agent", "enroll",
-                "--console", console.node_url, "--code", exp_code, "--pin", pin,
+                "--console", console.node_url, "--code", exp_code, "--pin", pin, "--org-key", org_key,
                 "--state-dir", str(tmp_path / "node_exp"),
             ],
             cwd=str(REPO_ROOT),
@@ -659,3 +689,166 @@ def test_node1_listener_isolation(tmp_path: Path) -> None:
         assert r.status_code == 401
     finally:
         console.stop()
+
+
+def test_node1_tls_pin_enforced_on_every_connection_and_reconnect(tmp_path: Path) -> None:
+    from demo.security_monitor.node_agent import _pinned_http_client, fetch_and_pin_tls_cert
+
+    # 1. A different certificate on the same URL/port after pinning is refused on the request itself.
+    console1 = _ConsoleProc(tmp_path / "c1")
+    node_port = console1.node_port
+    main_port = console1.main_port
+    cert_pem = tmp_path / "pinned.pem"
+    try:
+        res = httpx.post(
+            f"{console1.base_url}/api/governance/nodes",
+            json={"name": "pin-test"},
+            headers=ADMIN_HDR,
+            trust_env=False,
+        ).json()
+        fetch_and_pin_tls_cert(console1.node_url, res["tls_fingerprint"], cert_pem)
+    finally:
+        console1.stop()
+
+    # Start a second console on the exact same node_port with a brand-new TLS certificate
+    console2 = _ConsoleProc(tmp_path / "c2", main_port=main_port, node_port=node_port)
+    try:
+        with _pinned_http_client(console2.node_url, cert_pem, timeout=5.0) as client:
+            with pytest.raises((httpx.ConnectError, ssl.SSLError)):
+                client.post("/node/v1/heartbeat", json={})
+    finally:
+        console2.stop()
+
+    # 2. Reconnection is pinned too: restart console with a new cert mid-run -> node poll fails and task freezes.
+    c_dir = tmp_path / "c_reconn"
+    c_live = _ConsoleProc(c_dir, hb_timeout_s=15.0)
+    n_dir = tmp_path / "n_reconn"
+    nid, _, _ = _create_node_and_enroll(c_live, n_dir, "worker-reconn")
+    node_proc = _start_node_proc(n_dir, poll_timeout=1.0, heartbeat_interval=0.5, disconnect_timeout=2.0)
+    try:
+        r = httpx.post(
+            f"{c_live.base_url}/api/governance/run",
+            json={"prompt": "Compare target", "preset": "compare_target", "model": "scripted", "node_id": nid},
+            headers=ADMIN_HDR, timeout=10.0, trust_env=False,
+        )
+        assert r.status_code == 200
+        tid = r.json()["task_id"]
+        dl_wait = time.monotonic() + 10.0
+        while time.monotonic() < dl_wait:
+            exps = httpx.get(f"{c_live.base_url}/api/governance/expansions", headers=ADMIN_HDR, trust_env=False).json()
+            if any(e.get("task_id") == tid and e.get("status") == "PENDING" for e in exps):
+                break
+            time.sleep(0.15)
+
+        saved_main = c_live.main_port
+        saved_node = c_live.node_port
+        c_live.stop()
+
+        # Replace the console's TLS cert and restart on the same port
+        for fname in ("node_tls_cert.pem", "node_tls_key.pem"):
+            p = c_dir / "console_keys" / fname
+            if p.exists():
+                p.unlink()
+        c_live = _ConsoleProc(c_dir, hb_timeout_s=15.0, main_port=saved_main, node_port=saved_node)
+
+        import sqlite3 as _sq
+        frozen = False
+        dl_freeze = time.monotonic() + 8.0
+        while time.monotonic() < dl_freeze:
+            try:
+                with _sq.connect(f"file:{n_dir / 'node.db'}?mode=ro", uri=True) as conn:
+                    if conn.execute("SELECT 1 FROM task_freezes WHERE task_id = ? LIMIT 1", (tid,)).fetchone():
+                        frozen = True
+                        break
+            except _sq.Error:
+                pass
+            time.sleep(0.2)
+        assert frozen, "Node did not freeze running task when console restarted with a different TLS cert"
+    finally:
+        _stop_proc(node_proc)
+        c_live.stop()
+
+
+def test_node1_command_replay_expiry_and_already_decided(tmp_path: Path) -> None:
+    from demo.security_monitor.app.governance.models import ExpansionRequest, ExpansionStatus, RiskTier
+    from demo.security_monitor.app.governance.node_protocol import sign_console_envelope
+    from demo.security_monitor.node_agent import NodeAgent
+
+    console = _ConsoleProc(tmp_path / "c")
+    n_dir = tmp_path / "n"
+    try:
+        node_id, _, _ = _create_node_and_enroll(console, n_dir, "worker-replay")
+    finally:
+        console.stop()
+
+    # Point NodeAgent at console's org keys via enrolled config.json
+    agent = NodeAgent(n_dir)
+    # Seed a pending expansion request on the node
+    req = ExpansionRequest(
+        request_id="exp_replay_1",
+        task_id="task_replay_1",
+        agent_id="finance_bot",
+        resource_type="file_read",
+        resource_target="input/target_metrics.csv",
+        justification="test",
+        baseline_risk_tier=RiskTier.MEDIUM,
+        effective_risk_tier=RiskTier.MEDIUM,
+        status=ExpansionStatus.PENDING,
+        created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    )
+    agent.storage.save_expansion_request(req)
+
+    # Set console keys dir so sign_console_envelope uses the enrolled org key
+    os.environ["GOVERNANCE_KEYS_DIR"] = str(console.keys_dir)
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    # 1. Expired command is refused
+    expired_cmd = sign_console_envelope({
+        "command_id": "cmd_expired_1",
+        "node_id": node_id,
+        "kind": "expansion_decision",
+        "issued_at": (now - datetime.timedelta(minutes=5)).isoformat(),
+        "expires_at": (now - datetime.timedelta(minutes=3)).isoformat(),
+        "payload": {"request_id": "exp_replay_1", "task_id": "task_replay_1", "status": "APPROVED", "reason": "late"},
+    })
+    agent._handle_command(expired_cmd)
+    assert agent.storage.get_expansion_request("exp_replay_1").status == ExpansionStatus.PENDING
+
+    # 2. Valid command is applied once
+    valid_cmd = sign_console_envelope({
+        "command_id": "cmd_valid_1",
+        "node_id": node_id,
+        "kind": "expansion_decision",
+        "issued_at": now.isoformat(),
+        "expires_at": (now + datetime.timedelta(minutes=2)).isoformat(),
+        "payload": {"request_id": "exp_replay_1", "task_id": "task_replay_1", "status": "DENIED", "reason": "first"},
+    })
+    agent._handle_command(valid_cmd)
+    got = agent.storage.get_expansion_request("exp_replay_1")
+    assert got.status == ExpansionStatus.DENIED
+    assert got.reason == "first"
+
+    # 3. Same command envelope sent twice is ignored (even if request were reset)
+    # Also test: a new command_id trying to flip an already-decided request changes nothing
+    flip_cmd = sign_console_envelope({
+        "command_id": "cmd_flip_2",
+        "node_id": node_id,
+        "kind": "expansion_decision",
+        "issued_at": now.isoformat(),
+        "expires_at": (now + datetime.timedelta(minutes=2)).isoformat(),
+        "payload": {"request_id": "exp_replay_1", "task_id": "task_replay_1", "status": "APPROVED", "reason": "flip"},
+    })
+    agent._handle_command(flip_cmd)
+    got2 = agent.storage.get_expansion_request("exp_replay_1")
+    assert got2.status == ExpansionStatus.DENIED
+    assert got2.reason == "first"
+
+    # 4. After restarting NodeAgent, replaying cmd_valid_1 is still refused (persisted in node.db)
+    agent2 = NodeAgent(n_dir)
+    # Reset status in DB to PENDING to prove command_id deduplication blocks replay across restart
+    req.status = ExpansionStatus.PENDING
+    req.reason = None
+    agent2.storage.save_expansion_request(req)
+    agent2._handle_command(valid_cmd)
+    got3 = agent2.storage.get_expansion_request("exp_replay_1")
+    assert got3.status == ExpansionStatus.PENDING

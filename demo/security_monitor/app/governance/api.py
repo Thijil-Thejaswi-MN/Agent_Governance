@@ -4127,7 +4127,16 @@ def list_governance_nodes(request: Request = None) -> dict[str, Any]:
     user = get_current_user_session(request)
     storage = get_storage()
     from .node_protocol import get_node_tls_cert_and_fingerprint
+    from .signing import get_or_create_signing_key, load_public_keys
+    import base64 as _b64
+    import hashlib as _hl
     _, _, fp = get_node_tls_cert_and_fingerprint()
+    _, active_kid = get_or_create_signing_key("default")
+    org_key_sha256 = ""
+    for k in load_public_keys("default"):
+        if k.get("key_id") == active_kid and k.get("public_key"):
+            org_key_sha256 = _hl.sha256(_b64.b64decode(k["public_key"])).hexdigest()
+            break
     nodes = storage.list_nodes()
     if user.role not in (Role.ADMIN, Role.SECURITY_REVIEWER, Role.AUDITOR):
         # Non-admins see basic online/name list for "Run on" selector
@@ -4138,6 +4147,8 @@ def list_governance_nodes(request: Request = None) -> dict[str, Any]:
     return {
         "nodes": nodes,
         "tls_fingerprint": fp,
+        "org_key_id": active_kid,
+        "org_key_sha256": org_key_sha256,
         "node_port": os.getenv("NODE_PORT") or None,
     }
 
@@ -4171,18 +4182,28 @@ def create_governance_node(
         enroll_expires_at=expires_at,
     )
     from .node_protocol import get_node_tls_cert_and_fingerprint
+    from .signing import get_or_create_signing_key, load_public_keys
+    import base64 as _b64
     _, _, fp = get_node_tls_cert_and_fingerprint()
+    _, active_kid = get_or_create_signing_key("default")
+    org_key_sha256 = ""
+    for k in load_public_keys("default"):
+        if k.get("key_id") == active_kid and k.get("public_key"):
+            org_key_sha256 = _hl.sha256(_b64.b64decode(k["public_key"])).hexdigest()
+            break
     nport = os.getenv("NODE_PORT", "8443").strip() or "8443"
     host = request.url.hostname or "127.0.0.1"
     enroll_cmd = (
         f"python -m demo.security_monitor.node_agent enroll "
-        f"--console https://{host}:{nport} --code {code} --pin {fp}"
+        f"--console https://{host}:{nport} --code {code} --pin {fp} --org-key {org_key_sha256}"
     )
     return {
         "node": node,
         "code": code,
         "expires_at": expires_at,
         "tls_fingerprint": fp,
+        "org_key_id": active_kid,
+        "org_key_sha256": org_key_sha256,
         "enroll_command": enroll_cmd,
     }
 

@@ -11,6 +11,8 @@ export const NodesPage: React.FC = () => {
   const isAdmin = role === 'admin';
   const [nodes, setNodes] = useState<GovernanceNode[]>([]);
   const [tlsFingerprint, setTlsFingerprint] = useState<string>('');
+  const [orgKeyId, setOrgKeyId] = useState<string>('');
+  const [orgKeySha256, setOrgKeySha256] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -21,6 +23,8 @@ export const NodesPage: React.FC = () => {
     code: string;
     expires_at: string;
     tls_fingerprint: string;
+    org_key_id?: string;
+    org_key_sha256?: string;
     enroll_command: string;
     node_name: string;
   } | null>(null);
@@ -32,6 +36,8 @@ export const NodesPage: React.FC = () => {
       const res = await api.getNodes();
       setNodes(res.nodes || []);
       setTlsFingerprint(res.tls_fingerprint || '');
+      setOrgKeyId(res.org_key_id || '');
+      setOrgKeySha256(res.org_key_sha256 || '');
     } catch (e: any) {
       setError(e?.message || 'Could not load nodes.');
     } finally {
@@ -54,6 +60,8 @@ export const NodesPage: React.FC = () => {
         code: res.code,
         expires_at: res.expires_at,
         tls_fingerprint: res.tls_fingerprint,
+        org_key_id: res.org_key_id,
+        org_key_sha256: res.org_key_sha256,
         enroll_command: res.enroll_command,
         node_name: res.node?.name || newName.trim(),
       });
@@ -108,11 +116,21 @@ export const NodesPage: React.FC = () => {
       />
 
       {tlsFingerprint && (
-        <div className="rounded-xl border border-line bg-surface-1 px-4 py-3 text-[13px] flex flex-wrap items-center justify-between gap-2">
-          <span className="text-fg-2">Console TLS fingerprint</span>
-          <code id="console-tls-fingerprint" className="font-mono text-[12px] text-fg break-all">
-            {tlsFingerprint}
-          </code>
+        <div className="rounded-xl border border-line bg-surface-1 px-4 py-3 text-[13px] flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-fg-2">Console TLS fingerprint</span>
+            <code id="console-tls-fingerprint" className="font-mono text-[12px] text-fg break-all">
+              {tlsFingerprint}
+            </code>
+          </div>
+          {orgKeySha256 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-fg-2">Org signing key ({orgKeyId || 'default'}) SHA-256</span>
+              <code id="console-org-key-sha256" className="font-mono text-[12px] text-fg break-all">
+                {orgKeySha256}
+              </code>
+            </div>
+          )}
         </div>
       )}
 
@@ -161,6 +179,12 @@ export const NodesPage: React.FC = () => {
           <div className="text-fg-2">
             TLS fingerprint: <code className="font-mono text-fg break-all">{enrollResult.tls_fingerprint}</code>
           </div>
+          {enrollResult.org_key_sha256 && (
+            <div className="text-fg-2">
+              Org key ({enrollResult.org_key_id || 'default'}) SHA-256:{' '}
+              <code id="enroll-org-key" className="font-mono text-fg break-all">{enrollResult.org_key_sha256}</code>
+            </div>
+          )}
           <div className="text-fg-2">Run on the node machine:</div>
           <pre
             id="enroll-command"

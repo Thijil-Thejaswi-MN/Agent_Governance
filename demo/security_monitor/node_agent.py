@@ -57,6 +57,13 @@ def _normalize_pin(pin: str) -> str:
 
 def check_tls_pin(console_url: str, expected_pin: str, timeout: float = 5.0) -> None:
     """Connect to console_url over TLS and verify its leaf certificate SHA-256 fingerprint."""
+def fetch_and_pin_tls_cert(
+    console_url: str,
+    expected_pin: str,
+    cert_path: Path,
+    timeout: float = 5.0,
+) -> Path:
+    """Fetch the console's TLS certificate, verify its SHA-256 against expected_pin, and save PEM (0600)."""
     parsed = urlsplit(console_url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError(f"Console URL must be https://...: {console_url!r}")
@@ -76,13 +83,24 @@ def check_tls_pin(console_url: str, expected_pin: str, timeout: float = 5.0) -> 
         raise PermissionError(
             f"Console TLS fingerprint mismatch: expected {want or '<empty>'}, got {actual}"
         )
+    pem = ssl.DER_cert_to_PEM_cert(der).encode("ascii")
+    cert_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = os.open(str(cert_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(pem)
+    try:
+        os.chmod(str(cert_path), 0o600)
+    except OSError:
+        pass
+    return cert_path
 
 
-def _pinned_http_client(console_url: str, expected_pin: str, timeout: float = 30.0) -> httpx.Client:
-    check_tls_pin(console_url, expected_pin, timeout=min(5.0, timeout))
-    ctx = ssl.create_default_context()
+def _pinned_http_client(console_url: str, cert_pem_path: Path, timeout: float = 30.0) -> httpx.Client:
+    if not cert_pem_path.is_file():
+        raise FileNotFoundError(f"Pinned console TLS certificate not found: {cert_pem_path}")
+    ctx = ssl.create_default_context(cafile=str(cert_pem_path))
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx.verify_mode = ssl.CERT_REQUIRED
     return httpx.Client(base_url=console_url.rstrip("/"), verify=ctx, timeout=timeout, trust_env=False)
 
 
@@ -148,17 +166,26 @@ def collect_node_facts(*, running_tasks: list[str] | None = None) -> dict[str, A
     }
 
 
+def _org_key_sha256(pub_b64: str) -> str:
+    return hashlib.sha256(base64.b64decode(pub_b64)).hexdigest()
+
+
 def enroll_node(
     *,
     console_url: str,
     code: str,
     pin: str,
+    org_key: str,
     state_dir: Path = DEFAULT_STATE_DIR,
 ) -> dict[str, Any]:
+    want_org_key = _normalize_pin(org_key)
+    if not want_org_key:
+        raise ValueError("--org-key SHA-256 fingerprint is required")
     priv, key_id, pub_b64 = _load_or_create_node_key(state_dir)
     _ = priv  # private key never leaves the node
+    cert_pem_path = fetch_and_pin_tls_cert(console_url, pin, state_dir / "console_cert.pem", timeout=5.0)
     facts = collect_node_facts()
-    with _pinned_http_client(console_url, pin, timeout=15.0) as client:
+    with _pinned_http_client(console_url, cert_pem_path, timeout=15.0) as client:
         resp = client.post(
             "/node/v1/enroll",
             json={"code": code, "public_key": pub_b64, "facts": facts},
@@ -166,10 +193,19 @@ def enroll_node(
         if resp.status_code != 200:
             raise RuntimeError(f"Enrolment failed ({resp.status_code}): {resp.text}")
         env = resp.json()
-    payload = verify_console_envelope(env, (env.get("payload") or {}).get("org_public_keys") or [])
+    raw_keys = (env.get("payload") or {}).get("org_public_keys") or []
+    matching_keys = [
+        k for k in raw_keys
+        if isinstance(k, dict) and k.get("public_key") and _org_key_sha256(str(k["public_key"])) == want_org_key
+    ]
+    if not matching_keys:
+        raise PermissionError("Console org_public_keys do not include the pinned --org-key SHA-256")
+    payload = verify_console_envelope(env, matching_keys)
     cfg = {
         "console_url": console_url.rstrip("/"),
         "tls_pin": _normalize_pin(pin),
+        "console_cert_pem": str(cert_pem_path),
+        "org_key_sha256": want_org_key,
         "node_id": payload["node_id"],
         "node_name": payload["node_name"],
         "key_id": key_id,
@@ -203,6 +239,7 @@ class NodeAgent:
         self.node_name: str = self.cfg.get("node_name") or self.node_id
         self.console_url: str = self.cfg["console_url"]
         self.tls_pin: str = self.cfg["tls_pin"]
+        self.cert_pem_path: Path = Path(self.cfg.get("console_cert_pem") or (self.state_dir / "console_cert.pem"))
         self.org_public_keys: list[dict[str, Any]] = list(self.cfg.get("org_public_keys") or [])
 
         self.poll_timeout = float(poll_timeout)
@@ -234,7 +271,7 @@ class NodeAgent:
     def _get_client(self) -> httpx.Client:
         with self._http_lock:
             if self._client is None:
-                self._client = _pinned_http_client(self.console_url, self.tls_pin, timeout=self.poll_timeout + 10.0)
+                self._client = _pinned_http_client(self.console_url, self.cert_pem_path, timeout=self.poll_timeout + 10.0)
             return self._client
 
     def _reset_client(self) -> None:
@@ -292,6 +329,29 @@ class NodeAgent:
         if cmd.get("node_id") != self.node_id:
             logger.warning("Ignoring command addressed to wrong node_id %r", cmd.get("node_id"))
             return
+        cmd_id = str(cmd.get("command_id") or "").strip()
+        if not cmd_id:
+            logger.warning("Ignoring command without command_id")
+            return
+        exp_raw = cmd.get("expires_at")
+        if not exp_raw:
+            logger.warning("Ignoring command %s without expires_at", cmd_id)
+            return
+        try:
+            exp_dt = datetime.datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            logger.warning("Ignoring command %s with invalid expires_at %r", cmd_id, exp_raw)
+            return
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        if now_dt > exp_dt:
+            logger.warning("Ignoring expired command %s (expired %s)", cmd_id, exp_raw)
+            return
+        if not self.storage.mark_node_command_seen(cmd_id):
+            logger.warning("Ignoring replayed command %s", cmd_id)
+            return
+
         kind = cmd.get("kind")
         payload = cmd.get("payload") or {}
         if kind == "work_order":
@@ -307,6 +367,12 @@ class NodeAgent:
         status = str(payload.get("status") or "").upper()
         req = self.storage.get_expansion_request(req_id)
         if req is None:
+            return
+        if req.task_id != tid:
+            logger.warning("Ignoring expansion_decision %s: task_id %r != %r", req_id, tid, req.task_id)
+            return
+        if req.status != ExpansionStatus.PENDING:
+            logger.warning("Ignoring expansion_decision %s: already %s", req_id, req.status.value)
             return
         if status == "APPROVED":
             if payload.get("new_boundary"):
@@ -584,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     p_enr.add_argument("--console", required=True, help="Console node listener URL (https://host:port)")
     p_enr.add_argument("--code", required=True, help="One-time enrolment code")
     p_enr.add_argument("--pin", required=True, help="Console TLS SHA-256 fingerprint")
+    p_enr.add_argument("--org-key", required=True, help="Console org signing public key SHA-256 fingerprint")
     p_enr.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="Node state directory")
 
     p_run = sub.add_parser("run", help="Run the node agent long-poll loop")
@@ -598,6 +665,7 @@ def main(argv: list[str] | None = None) -> int:
             console_url=args.console,
             code=args.code,
             pin=args.pin,
+            org_key=args.org_key,
             state_dir=Path(args.state_dir),
         )
         print(f"Enrolled node {cfg['node_id']} ({cfg['node_name']}) with key {cfg['key_id']}")

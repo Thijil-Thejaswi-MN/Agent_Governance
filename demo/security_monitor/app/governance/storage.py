@@ -676,6 +676,12 @@ class GovernanceStorage:
                     PRIMARY KEY (task_id, rel_path)
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS node_seen_commands (
+                    command_id TEXT PRIMARY KEY,
+                    seen_at TEXT NOT NULL
+                )
+            """)
 
             # 14. Task Context Labels (Integrity and Confidentiality tracking)
             cursor.execute("""
@@ -988,6 +994,19 @@ class GovernanceStorage:
                     )
                 )
             return out
+
+    def mark_node_command_seen(self, command_id: str) -> bool:
+        """Record a console command_id on the node. Returns True if newly seen, False if already seen."""
+        cid = str(command_id or "").strip()
+        if not cid:
+            return False
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO node_seen_commands (command_id, seen_at) VALUES (?, ?)",
+                (cid, now_iso),
+            )
+            return cur.rowcount == 1
 
     # --- Boundary Methods ---
     def save_boundary(self, boundary: TaskBoundary) -> None:
@@ -4036,3 +4055,16 @@ class GovernanceStorage:
                     )
                 )
             return out
+
+    def mark_node_command_seen(self, command_id: str) -> bool:
+        """Record a console command_id on the node. Returns True if newly seen, False if already seen."""
+        cid = str(command_id or "").strip()
+        if not cid:
+            return False
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO node_seen_commands (command_id, seen_at) VALUES (?, ?)",
+                (cid, now_iso),
+            )
+            return cur.rowcount == 1
