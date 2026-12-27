@@ -293,6 +293,12 @@ def build_receipt(
     else:
         inc_ids = []
     receipt["incidents"] = inc_ids
+    # PUSH-1: push configs, refusals and sends of an inbound A2A task. Entries after this point are
+    # added by a2a_push.reseal_receipt, which seals the whole record again.
+    if hasattr(storage, "list_push_log"):
+        push_log = storage.list_push_log(task.task_id)
+        if push_log:
+            receipt["push_notifications"] = push_log
     if getattr(task, "parent_task_id", None):
         receipt["parent_task_id"] = task.parent_task_id
         receipt["root_task_id"] = getattr(task, "root_task_id", None)

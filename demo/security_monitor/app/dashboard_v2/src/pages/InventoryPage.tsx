@@ -636,6 +636,96 @@ const McpClientCard: React.FC<{
   );
 };
 
+/** PUSH-1: the hosts an outside caller may name in a push notification config. Empty refuses push. */
+export function OutsideCallerPushHosts({
+  caller,
+  canEdit,
+  onSave,
+}: {
+  caller: import('../types').OutsideCallerRecord;
+  canEdit: boolean;
+  onSave: (callerId: string, hosts: string[]) => Promise<void>;
+}) {
+  const hosts = caller.push_hosts ?? [];
+  const [value, setValue] = useState(hosts.join(', '));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const fieldId = `push-hosts-${caller.caller_id}`;
+  const hintId = `push-hosts-hint-${caller.caller_id}`;
+
+  useEffect(() => {
+    setValue((caller.push_hosts ?? []).join(', '));
+  }, [caller.push_hosts]);
+
+  if (!canEdit) {
+    return (
+      <span className="text-[12px]" data-push-hosts={caller.caller_id}>
+        <span className="text-fg-3">Push hosts: </span>
+        <span className="font-mono text-fg [overflow-wrap:anywhere]">{hosts.length ? hosts.join(', ') : 'none (push refused)'}</span>
+      </span>
+    );
+  }
+  return (
+    <form
+      className="flex flex-col gap-1.5 min-w-0"
+      data-push-hosts-form={caller.caller_id}
+      onSubmit={async e => {
+        e.preventDefault();
+        const list = value
+          .split(/[\s,]+/)
+          .map(h => h.trim())
+          .filter(Boolean);
+        setBusy(true);
+        setErr(null);
+        setSaved(false);
+        try {
+          await onSave(caller.caller_id, list);
+          setSaved(true);
+        } catch (ex: any) {
+          setErr(ex?.message || 'Could not save push hosts.');
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <label className="text-[11px] text-fg-3" htmlFor={fieldId}>
+        Push hosts
+      </label>
+      <div className="flex items-center gap-2 flex-wrap min-w-0">
+        <input
+          id={fieldId}
+          type="text"
+          value={value}
+          onChange={e => {
+            setValue(e.target.value);
+            setSaved(false);
+          }}
+          placeholder="hooks.example.com, hooks.example.com:8443"
+          aria-describedby={hintId}
+          className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-line bg-surface-1 text-[12px] font-mono text-fg focus:outline-hidden"
+        />
+        <Button size="sm" variant="secondary" type="submit" id={`push-hosts-save-${caller.caller_id}`} disabled={busy}>
+          {busy ? 'Saving…' : 'Save'}
+        </Button>
+      </div>
+      <span id={hintId} className="text-[11px] text-fg-3">
+        Exact host names, with :port for a port other than 443. Leave empty to refuse push notifications.
+      </span>
+      {saved && !err && (
+        <span role="status" className="text-[11px] text-fg-2">
+          Saved: {hosts.length ? hosts.join(', ') : 'none (push refused)'}
+        </span>
+      )}
+      {err && (
+        <span role="alert" className="text-[11px] text-bad">
+          {err}
+        </span>
+      )}
+    </form>
+  );
+}
+
 export const InventoryPage: React.FC = () => {
   const { role } = useAuth();
   const [activeTab, setActiveTab] = useState<'inventory' | 'discovered'>('inventory');
@@ -683,6 +773,11 @@ export const InventoryPage: React.FC = () => {
         setError(null);
       })
       .catch(err => setError(err?.message || 'Could not load the agents.'));
+  }, []);
+
+  const savePushHosts = useCallback(async (callerId: string, hosts: string[]) => {
+    const updated = await api.setOutsideCallerPushHosts(callerId, hosts);
+    setOutsideCallers(prev => prev.map(c => (c.caller_id === callerId ? updated : c)));
   }, []);
 
   const loadDiscovered = useCallback(() => {
@@ -1042,6 +1137,7 @@ export const InventoryPage: React.FC = () => {
                         <span><span className="text-fg-3">Allowed agents: </span><span className="font-mono text-fg">{oc.allowed_agents.length ? oc.allowed_agents.join(', ') : 'none'}</span></span>
                         <span><span className="text-fg-3">Open task limit: </span><span className="font-mono text-fg">{oc.max_open_tasks}</span></span>
                       </div>
+                      <OutsideCallerPushHosts caller={oc} canEdit={role === 'admin'} onSave={savePushHosts} />
                     </li>
                   ))}
                 </ul>

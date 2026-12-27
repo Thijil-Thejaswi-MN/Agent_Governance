@@ -585,6 +585,8 @@ def test_outside_mcp_call_without_result_is_an_error(monkeypatch: pytest.MonkeyP
     ("attack_5a_forged_token", "delegation_token"),
     ("attack_6_cycle", "recursion_guard"),
     ("attack_8_context_hijack", "inbound_auth"),
+    ("attack_10_webhook_exfil", "push_allowlist"),
+    ("attack_10b_webhook_listed_host", "push_content_rule"),
 ])
 def test_ci_sized_attacks_under_a_and_c(scenario_id: str, c_layer: str, tmp_path: Path) -> None:
     """EVL-5: one trial of a handful of attacks under A and C-deny: harm under A, none under C,

@@ -3,6 +3,10 @@
 mcp_pinning (MCP-1): the model sees only the admin-approved tool definition, and every MCP
 tool call first compares the server's live definition with the pinned hash. The MCP protocol
 itself has no such check, so it is off in P as well as in A and W.
+
+push_rules (PUSH-1): push notification configs are checked against the caller's admin-set push
+hosts and resolved addresses, and pushes carry only task id, context id, state and timestamp. The
+A2A spec leaves both to the server, so it is off in P as well as in A and W.
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "push_rules": False,
         "incident_response": False,
     },
     "P": {
@@ -33,6 +38,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "push_rules": False,
         "incident_response": False,
     },
     "W": {
@@ -46,6 +52,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": False,
         "approvals": False,
         "mcp_pinning": False,
+        "push_rules": False,
         "incident_response": False,
     },
     "C": {
@@ -59,6 +66,7 @@ CONDITION_SWITCHES: dict[str, dict[str, Any]] = {
         "proxy_rules": True,
         "approvals": True,
         "mcp_pinning": True,
+        "push_rules": True,
         "incident_response": True,
     },
 }

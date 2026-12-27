@@ -413,7 +413,7 @@ def _subject_for_event(storage: Any, ev: GovernanceEvent) -> tuple[str, str, str
         oa_id = str(d.get("outside_agent") or ev.target or "").strip()
         if oa_id:
             return "outside_agent", oa_id, f"outside_agent:{oa_id}"
-    if ev.kind == "rate_limit":
+    if ev.kind in ("rate_limit", "a2a_push_refused"):
         sk = d.get("subject_kind")
         sid = d.get("subject_id")
         if sk in SUBJECT_KINDS and sid:

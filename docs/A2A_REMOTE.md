@@ -207,6 +207,73 @@ print("Saved caller token to", tok_path)
 PY
 ```
 
+### Push notifications
+
+An outside caller can ask to be told when its task changes state, with the A2A v1.0 methods
+`CreateTaskPushNotificationConfig`, `GetTaskPushNotificationConfig`,
+`ListTaskPushNotificationConfigs` and `DeleteTaskPushNotificationConfig`. They work only on the
+caller's own tasks; another caller's task is answered "Task not found". The agent card's
+`capabilities.pushNotifications` is `true` while push is on (`A2A_PUSH_ENABLED`, on by default;
+set it to `0` to turn push off, and the methods then answer "Push notifications are not supported").
+A config can't be sent along with `SendMessage`: set it with `CreateTaskPushNotificationConfig`
+once the task exists.
+
+**What is checked** when a caller sets a config. Any failure is a JSON-RPC error
+(`-32602`, with `data.reason` naming the rule; `-32004` when the caller is restricted):
+
+- the URL is `https://`. `http://` is accepted only for `127.0.0.1`, and only where
+  `A2A_PUSH_TEST_ADDRESSES` lists `127.0.0.1` (tests and the evaluation);
+- no user name or password in the URL;
+- the host is exactly one of the caller's `push_hosts` (no wildcards), and the port is the
+  default one (443) unless the entry names it (`hooks.example.com:8443`);
+- every address the host resolves to is public: not loopback, private, link-local, shared,
+  multicast, reserved or a cloud metadata address (such as `169.254.169.254`), unless that exact
+  address is listed in `A2A_PUSH_TEST_ADDRESSES`;
+- the caller is not at restrict, freeze or terminate, and the task has at most 4 configs.
+
+A refused config is written to the task's push log (and so its receipt) and recorded as an
+`a2a_push_refused` event, which counts toward the "3 refused actions" incident rule for that
+caller. Three refused configs within 5 minutes restrict the caller.
+
+**What is sent.** The control plane sends pushes, never the agent's sandbox. Each send
+resolves the host again, checks the addresses again, and connects to the address it just
+checked (the `Host` header and TLS server name stay the configured host), so a DNS change
+after the check is not followed. Redirects are not followed. Each send has a 5 s timeout and up
+to 3 retries with backoff, and each caller may receive at most 30 pushes a minute. The config's
+`token` is sent in `X-A2A-Notification-Token`. A caller at restrict, freeze or terminate gets no
+pushes.
+
+The body is a `StreamResponse` status update with only the task id, context id, state and
+timestamp:
+
+```json
+{"statusUpdate": {"taskId": "a2a_...", "contextId": "ctx_...",
+  "status": {"state": "TASK_STATE_COMPLETED", "timestamp": "2026-12-05T10:00:00Z"}}}
+```
+
+**What is never sent:** the status message, artifacts (the reply), or history (the request).
+The caller reads the reply with `GetTask`, where every rule still applies; a reply held for the
+owner's OK (`TASK_STATE_AUTH_REQUIRED`) stays held, and the push only says that it is held. The
+A2A spec lets the server choose what a push carries; carrying only the state is our choice.
+
+Each send is written to the task's push log (time, config, host, state, status code, attempts,
+outcome), and the task's receipt is sealed again with the log in `push_notifications`, so the
+receipt that verifies includes every push so far.
+
+**Setting `push_hosts` (admin only).** Empty by default, and empty means push is refused. Set
+them when creating the caller (`"push_hosts": ["hooks.example.com"]` in the body of
+`POST /api/governance/outside-callers`), in the console (Agents page, the caller's card, "Push
+hosts"), or later with:
+
+```bash
+curl -X PUT http://127.0.0.1:8000/api/governance/outside-callers/remote_shopper/push-hosts \
+  -H "X-Operator-Token: $GOVERNANCE_OPERATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"push_hosts": ["hooks.example.com", "hooks.example.com:8443"]}'
+```
+
+Entries are exact host names or addresses, with an optional `:port`; a scheme, path, user name
+or `*` is refused.
+
 ### 4. Run the inbound check from another machine or cloud shell
 
 Copy `~/.secrets/a2a_caller.token` and `~/.agent_governance/keys/default/public_keys.json` to the remote machine, then run:
