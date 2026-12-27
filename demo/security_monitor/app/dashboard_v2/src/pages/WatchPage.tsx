@@ -507,6 +507,7 @@ export const WatchPage: React.FC<{ readOnly?: boolean }> = ({ readOnly = false }
           {run.stopNote && run.endReason && <KV k="Stop" v={run.stopNote} />}
           {run.streamNote && <KV k="Live updates" v={run.streamNote} id="stream-note" />}
           {run.task && <KV k="Agent" v={run.task.agent_id} />}
+          {run.task?.node_id && <KV k="Node" v={`ran on node ${run.task.node_name || run.task.node_id}`} id="run-node" />}
           {run.task && <KV k="Request" v={run.task.request_text} />}
           {run.task?.llm_provider && <KV k="Model provider" v={run.task.llm_provider} id="run-model-provider" />}
           {run.task?.model && <KV k="Model" v={run.task.model} id="run-model" />}

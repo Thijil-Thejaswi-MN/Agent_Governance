@@ -7,10 +7,12 @@ from fastapi import FastAPI, Request, Response, Query
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import asyncio
 import json
 import logging
 import os
 import sys
+import threading
 import urllib.parse
 from ..core.models import PolicyAction, SecuritySeverity, SecurityViolation
 from ..cards.normalizer import normalize_agent_card
@@ -127,12 +129,16 @@ def create_app(
         from ..governance.api import enforce_bind_policy
         enforce_bind_policy(resolve_bind_host())
 
+    _node_watchdog_stop = threading.Event()
+
     @app.on_event("startup")
     async def start_standing_rule_watcher() -> None:
         # Off unless GOVERNANCE_STANDING_RULES=1; never on during evaluations.
-        from ..governance.api import start_rule_watcher, start_siem_sender
+        from ..governance.api import get_storage, start_rule_watcher, start_siem_sender
+        from ..governance.node_protocol import start_node_watchdog
         start_rule_watcher()
         start_siem_sender()
+        start_node_watchdog(get_storage, _node_watchdog_stop)
 
     @app.on_event("startup")
     async def start_ebpf_loader_if_selected() -> None:
@@ -145,6 +151,7 @@ def create_app(
     @app.on_event("shutdown")
     async def shutdown() -> None:
         from ..governance.api import stop_rule_watcher, stop_siem_sender
+        _node_watchdog_stop.set()
         stop_rule_watcher()
         stop_siem_sender()
         await app.state.http_client.aclose()
@@ -2925,21 +2932,64 @@ def enforce_inbound_listener_auth() -> None:
         )
 
 
+def create_node_app() -> FastAPI:
+    """Dedicated TLS listener for remote node agents (/node/v1/* only)."""
+    from ..governance.node_protocol import node_router
+
+    node_app = FastAPI(
+        title="Agent Governance Node Listener",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    node_app.include_router(node_router, tags=["nodes"])
+    return node_app
+
+
+def get_node_port() -> int | None:
+    raw = os.getenv("NODE_PORT", "").strip()
+    if not raw:
+        return None
+    port = int(raw)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid NODE_PORT '{raw}'; must be 1..65535")
+    return port
+
+
+def get_node_bind() -> str:
+    return os.getenv("NODE_BIND", "127.0.0.1").strip() or "127.0.0.1"
+
+
 async def serve_with_optional_inbound(host: str, port: int) -> None:
     import uvicorn
 
     main_cfg = uvicorn.Config(app, host=host, port=port, log_level="info")
     main_server = uvicorn.Server(main_cfg)
-    inbound_port = get_inbound_port()
-    if inbound_port is None:
-        await main_server.serve()
-        return
+    servers = [main_server.serve()]
 
-    enforce_inbound_listener_auth()
-    inbound_app = create_inbound_a2a_app()
-    inbound_cfg = uvicorn.Config(inbound_app, host="127.0.0.1", port=inbound_port, log_level="info")
-    inbound_server = uvicorn.Server(inbound_cfg)
-    await asyncio.gather(main_server.serve(), inbound_server.serve())
+    inbound_port = get_inbound_port()
+    if inbound_port is not None:
+        enforce_inbound_listener_auth()
+        inbound_app = create_inbound_a2a_app()
+        inbound_cfg = uvicorn.Config(inbound_app, host="127.0.0.1", port=inbound_port, log_level="info")
+        servers.append(uvicorn.Server(inbound_cfg).serve())
+
+    node_port = get_node_port()
+    if node_port is not None:
+        from ..governance.node_protocol import get_node_tls_cert_and_fingerprint
+        cert_path, key_path, _ = get_node_tls_cert_and_fingerprint()
+        node_app = create_node_app()
+        node_cfg = uvicorn.Config(
+            node_app,
+            host=get_node_bind(),
+            port=node_port,
+            ssl_certfile=str(cert_path),
+            ssl_keyfile=str(key_path),
+            log_level="info",
+        )
+        servers.append(uvicorn.Server(node_cfg).serve())
+
+    await asyncio.gather(*servers)
 
 
 app = create_app()

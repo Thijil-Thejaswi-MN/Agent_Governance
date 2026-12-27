@@ -639,6 +639,18 @@ def _apply_level_effect(
         if LEVEL_RANK.get(new_level, 0) >= LEVEL_RANK["restrict"]:
             _close_proxies_and_mcp_for_tasks(storage, tids, f"incident:{inc_id}:{new_level}")
             _expire_tree_pending_oks(storage, tids, f"incident {inc_id}: tree at {new_level}", resource_types=("a2a_reply",))
+            if hasattr(storage, "enqueue_node_command"):
+                from .node_protocol import notify_node_command
+                for tid in tids:
+                    t_obj = storage.get_task(tid)
+                    if t_obj and getattr(t_obj, "node_id", None):
+                        storage.enqueue_node_command(
+                            command_id=f"cmd_{uuid.uuid4().hex[:12]}",
+                            node_id=t_obj.node_id,
+                            kind=new_level,
+                            payload={"task_id": tid, "incident_id": inc_id, "level": new_level, "reason": reason},
+                        )
+                        notify_node_command(t_obj.node_id)
         if new_level == "freeze" and not already_frozen:
             t0 = time.monotonic()
             for lc in get_live_launchers_for_tree(storage, sid):

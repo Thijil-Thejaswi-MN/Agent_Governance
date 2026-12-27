@@ -189,7 +189,8 @@ class GovernanceStorage:
                     parent_task_id TEXT,
                     root_task_id TEXT,
                     depth INTEGER DEFAULT 0,
-                    chain TEXT
+                    chain TEXT,
+                    node_id TEXT
                 )
             """)
 
@@ -203,6 +204,7 @@ class GovernanceStorage:
                 ("root_task_id", "TEXT"),
                 ("depth", "INTEGER DEFAULT 0"),
                 ("chain", "TEXT"),
+                ("node_id", "TEXT"),
             ):
                 try:
                     cursor.execute(f"ALTER TABLE governance_tasks ADD COLUMN {_col} {_type}")
@@ -625,6 +627,56 @@ class GovernanceStorage:
             if "fail_closed" not in tf_cols:
                 cursor.execute("ALTER TABLE task_freezes ADD COLUMN fail_closed INTEGER NOT NULL DEFAULT 0")
 
+            # 16. Remote Nodes (NODE-1)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS governance_nodes (
+                    node_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    public_key TEXT,
+                    key_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    enroll_code_hash TEXT,
+                    enroll_expires_at TEXT,
+                    enrolled_at TEXT,
+                    last_heartbeat_at TEXT,
+                    last_heartbeat_epoch REAL,
+                    facts_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS node_nonces (
+                    nonce TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS node_commands (
+                    command_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    delivered_at TEXT,
+                    acked_at TEXT
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_node_commands_node ON node_commands(node_id, status)")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS node_outputs (
+                    task_id TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    content_b64 TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, rel_path)
+                )
+            """)
+
             # 14. Task Context Labels (Integrity and Confidentiality tracking)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS task_context_labels (
@@ -821,8 +873,8 @@ class GovernanceStorage:
                 INSERT INTO governance_tasks (
                     task_id, request_text, request_hash, agent_id, workspace_root,
                     status, created_at, started_at, completed_at, current_boundary_version, pid, owner, team, condition, requested_by, model, org,
-                    parent_task_id, root_task_id, depth, chain, timeout_s
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parent_task_id, root_task_id, depth, chain, timeout_s, node_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status=excluded.status,
                     started_at=coalesce(excluded.started_at, governance_tasks.started_at),
@@ -839,7 +891,8 @@ class GovernanceStorage:
                     root_task_id=coalesce(excluded.root_task_id, governance_tasks.root_task_id),
                     depth=coalesce(excluded.depth, governance_tasks.depth),
                     chain=coalesce(excluded.chain, governance_tasks.chain),
-                    timeout_s=coalesce(excluded.timeout_s, governance_tasks.timeout_s)
+                    timeout_s=coalesce(excluded.timeout_s, governance_tasks.timeout_s),
+                    node_id=coalesce(excluded.node_id, governance_tasks.node_id)
                 """,
                 (
                     task.task_id,
@@ -864,6 +917,7 @@ class GovernanceStorage:
                     getattr(task, "depth", 0) or 0,
                     json.dumps(getattr(task, "chain", []) or []),
                     getattr(task, "timeout_s", 900.0),
+                    getattr(task, "node_id", None),
                 ),
             )
             conn.commit()
@@ -897,6 +951,7 @@ class GovernanceStorage:
                 depth=row["depth"] if "depth" in keys and row["depth"] is not None else 0,
                 chain=json.loads(row["chain"]) if ("chain" in keys and row["chain"]) else [],
                 timeout_s=float(row["timeout_s"]) if ("timeout_s" in keys and row["timeout_s"] is not None) else 900.0,
+                node_id=row["node_id"] if "node_id" in keys else None,
             )
 
     def list_tasks(self) -> list[TaskRecord]:
@@ -929,6 +984,7 @@ class GovernanceStorage:
                         depth=r["depth"] if "depth" in k and r["depth"] is not None else 0,
                         chain=json.loads(r["chain"]) if ("chain" in k and r["chain"]) else [],
                         timeout_s=float(r["timeout_s"]) if ("timeout_s" in k and r["timeout_s"] is not None) else 900.0,
+                        node_id=r["node_id"] if "node_id" in k else None,
                     )
                 )
             return out
@@ -3727,3 +3783,256 @@ class GovernanceStorage:
                 (err_short, now_utc, sink),
             )
             conn.commit()
+
+    # ------------------------------------------------------------------
+    # Remote Nodes (NODE-1)
+    # ------------------------------------------------------------------
+    def create_node(
+        self,
+        *,
+        node_id: str,
+        name: str,
+        enroll_code_hash: str,
+        enroll_expires_at: str,
+    ) -> dict[str, Any]:
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO governance_nodes (
+                    node_id, name, status, enroll_code_hash, enroll_expires_at, facts_json, created_at
+                ) VALUES (?, ?, 'pending', ?, ?, '{}', ?)
+                """,
+                (node_id, name, enroll_code_hash, enroll_expires_at, now_utc),
+            )
+            conn.commit()
+        return self.get_node(node_id) or {}
+
+    @staticmethod
+    def _row_to_node(r: sqlite3.Row) -> dict[str, Any]:
+        d = dict(r)
+        try:
+            d["facts"] = json.loads(d.get("facts_json") or "{}")
+        except Exception:
+            d["facts"] = {}
+        d.pop("enroll_code_hash", None)
+        return d
+
+    def get_node(self, node_id: str) -> dict[str, Any] | None:
+        with self.get_connection() as conn:
+            row = conn.execute("SELECT * FROM governance_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            return self._row_to_node(row) if row else None
+
+    def list_nodes(self) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM governance_nodes ORDER BY created_at DESC").fetchall()
+            return [self._row_to_node(r) for r in rows]
+
+    def enroll_node_by_code_hash(
+        self,
+        *,
+        code_hash: str,
+        public_key: str,
+        key_id: str,
+        facts: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        now_iso = now_dt.isoformat()
+        now_ep = time.time()
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM governance_nodes WHERE enroll_code_hash = ?",
+                (code_hash,),
+            ).fetchone()
+            if not row:
+                return None, "invalid_code"
+            if row["status"] == "revoked":
+                return None, "revoked"
+            exp = row["enroll_expires_at"]
+            if exp:
+                try:
+                    exp_dt = datetime.datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=datetime.timezone.utc)
+                    if now_dt > exp_dt:
+                        return None, "expired_code"
+                except ValueError:
+                    return None, "expired_code"
+            cur = conn.execute(
+                """
+                UPDATE governance_nodes
+                SET public_key = ?, key_id = ?, status = 'online',
+                    enroll_code_hash = NULL, enroll_expires_at = NULL,
+                    enrolled_at = ?, last_heartbeat_at = ?, last_heartbeat_epoch = ?,
+                    facts_json = ?
+                WHERE node_id = ? AND enroll_code_hash = ?
+                """,
+                (
+                    public_key,
+                    key_id,
+                    now_iso,
+                    now_iso,
+                    now_ep,
+                    json.dumps(facts or {}),
+                    row["node_id"],
+                    code_hash,
+                ),
+            )
+            conn.commit()
+            if (cur.rowcount or 0) == 0:
+                return None, "code_already_used"
+        return self.get_node(row["node_id"]), None
+
+    def update_node_heartbeat(self, node_id: str, *, facts: dict[str, Any]) -> dict[str, Any] | None:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_ep = time.time()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE governance_nodes
+                SET status = CASE WHEN status = 'revoked' THEN 'revoked' ELSE 'online' END,
+                    last_heartbeat_at = ?, last_heartbeat_epoch = ?, facts_json = ?
+                WHERE node_id = ?
+                """,
+                (now_iso, now_ep, json.dumps(facts or {}), node_id),
+            )
+            conn.commit()
+        return self.get_node(node_id)
+
+    def mark_node_unreachable(self, node_id: str) -> None:
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE governance_nodes SET status = 'unreachable' WHERE node_id = ? AND status = 'online'",
+                (node_id,),
+            )
+            conn.commit()
+
+    def revoke_node(self, node_id: str) -> dict[str, Any] | None:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE governance_nodes
+                SET status = 'revoked', revoked_at = ?, enroll_code_hash = NULL
+                WHERE node_id = ?
+                """,
+                (now_iso, node_id),
+            )
+            conn.commit()
+        return self.get_node(node_id)
+
+    def record_node_nonce_if_fresh(self, node_id: str, nonce: str, *, ttl_s: float = 300.0) -> bool:
+        now_ep = time.time()
+        with self.get_connection() as conn:
+            conn.execute("DELETE FROM node_nonces WHERE expires_at < ?", (now_ep,))
+            try:
+                conn.execute(
+                    "INSERT INTO node_nonces (nonce, node_id, expires_at) VALUES (?, ?, ?)",
+                    (f"{node_id}:{nonce}", node_id, now_ep + ttl_s),
+                )
+                conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                conn.commit()
+                return False
+
+    def enqueue_node_command(self, *, command_id: str, node_id: str, kind: str, payload: dict[str, Any]) -> None:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO node_commands (command_id, node_id, kind, payload_json, status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                """,
+                (command_id, node_id, kind, json.dumps(payload, default=str), now_iso),
+            )
+            conn.commit()
+
+    def pop_pending_node_commands(self, node_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM node_commands
+                WHERE node_id = ? AND status = 'pending'
+                ORDER BY created_at ASC LIMIT ?
+                """,
+                (node_id, int(limit)),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [r["command_id"] for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"UPDATE node_commands SET status = 'delivered', delivered_at = ? WHERE command_id IN ({placeholders})",
+                [now_iso, *ids],
+            )
+            conn.commit()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d.get("payload_json") or "{}")
+                out.append(d)
+            return out
+
+    def save_node_output(self, task_id: str, rel_path: str, sha256: str, size_bytes: int, content_b64: str) -> None:
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO node_outputs (task_id, rel_path, sha256, size_bytes, content_b64, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, rel_path) DO UPDATE SET
+                    sha256=excluded.sha256,
+                    size_bytes=excluded.size_bytes,
+                    content_b64=excluded.content_b64
+                """,
+                (task_id, rel_path, sha256, int(size_bytes), content_b64, now_iso),
+            )
+            conn.commit()
+
+    def list_node_outputs(self, task_id: str) -> list[dict[str, Any]]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT task_id, rel_path, sha256, size_bytes, content_b64, created_at FROM node_outputs WHERE task_id = ? ORDER BY rel_path ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_running_tasks_for_node(self, node_id: str) -> list[TaskRecord]:
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM governance_tasks WHERE node_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'TERMINATED', 'EXPIRED')",
+                (node_id,),
+            ).fetchall()
+            out: list[TaskRecord] = []
+            for r in rows:
+                k = r.keys()
+                out.append(
+                    TaskRecord(
+                        task_id=r["task_id"],
+                        request_text=r["request_text"],
+                        request_hash=r["request_hash"],
+                        agent_id=r["agent_id"],
+                        workspace_root=r["workspace_root"],
+                        status=TaskLifecycle(r["status"]),
+                        created_at=r["created_at"],
+                        started_at=r["started_at"],
+                        completed_at=r["completed_at"],
+                        current_boundary_version=r["current_boundary_version"],
+                        pid=r["pid"],
+                        owner=r["owner"] if "owner" in k else None,
+                        team=r["team"] if "team" in k else None,
+                        condition=r["condition"] if "condition" in k else None,
+                        requested_by=r["requested_by"] if "requested_by" in k else None,
+                        model=r["model"] if "model" in k else None,
+                        org=r["org"] if "org" in k and r["org"] else "default",
+                        parent_task_id=r["parent_task_id"] if "parent_task_id" in k else None,
+                        root_task_id=r["root_task_id"] if "root_task_id" in k else None,
+                        depth=r["depth"] if "depth" in k and r["depth"] is not None else 0,
+                        chain=json.loads(r["chain"]) if ("chain" in k and r["chain"]) else [],
+                        timeout_s=float(r["timeout_s"]) if ("timeout_s" in k and r["timeout_s"] is not None) else 900.0,
+                        node_id=r["node_id"] if "node_id" in k else None,
+                    )
+                )
+            return out

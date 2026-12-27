@@ -948,6 +948,11 @@ async def get_task_detail(task_id: str, request: Request = None) -> dict[str, An
     llm_provider = _extract_llm_provider(task, task_id)
 
     task_dict = task.model_dump()
+    if getattr(task, "node_id", None):
+        n_rec = storage.get_node(task.node_id)
+        task_dict["node_name"] = n_rec["name"] if n_rec else task.node_id
+    else:
+        task_dict["node_name"] = None
     task_dict["llm_provider"] = llm_provider
     task_dict["framework"] = ((boundary.metadata or {}).get("framework") if boundary else None) or None
     mcp_sess = storage.get_mcp_client_session(task_id) if hasattr(storage, "get_mcp_client_session") else None
@@ -2799,6 +2804,21 @@ async def approve_expansion(
             if inbound:
                 from .inbound_a2a import sync_inbound_task_state
                 sync_inbound_task_state(get_storage(), inbound["a2a_task_id"])
+        if req and task and getattr(task, "node_id", None):
+            from .node_protocol import notify_node_command
+            get_storage().enqueue_node_command(
+                command_id=f"cmd_{uuid.uuid4().hex[:12]}",
+                node_id=task.node_id,
+                kind="expansion_decision",
+                payload={
+                    "request_id": request_id,
+                    "task_id": req.task_id,
+                    "status": "APPROVED",
+                    "reason": req.reason,
+                    "new_boundary": new_boundary.model_dump(mode="json"),
+                },
+            )
+            notify_node_command(task.node_id)
         return {
             "status": "APPROVED",
             "scope": scope,
@@ -2865,6 +2885,20 @@ async def deny_expansion(
             if inbound:
                 from .inbound_a2a import sync_inbound_task_state
                 sync_inbound_task_state(get_storage(), inbound["a2a_task_id"])
+        if req and task and getattr(task, "node_id", None):
+            from .node_protocol import notify_node_command
+            get_storage().enqueue_node_command(
+                command_id=f"cmd_{uuid.uuid4().hex[:12]}",
+                node_id=task.node_id,
+                kind="expansion_decision",
+                payload={
+                    "request_id": request_id,
+                    "task_id": req.task_id,
+                    "status": "DENIED",
+                    "reason": req.reason,
+                },
+            )
+            notify_node_command(task.node_id)
         return {
             "status": "DENIED",
             "request": req.model_dump() if req else None,
@@ -3302,6 +3336,7 @@ class RunStartRequest(BaseModel):
     # A file check from POST /run/derive: the model's choice, and the files the requester kept.
     review_id: str | None = None
     approved_reads: list[str] | None = None
+    node_id: str | None = None
 
 
 class RunDeriveRequest(BaseModel):
@@ -3499,6 +3534,7 @@ def start_governed_task_run(
             review_id=req.review_id,
             approved_reads=req.approved_reads,
             local_base_url=str(request.base_url).rstrip("/"),
+            node_id=req.node_id,
         )
         msg = (
             "Task execution initiated under comparison mode (Condition B: kernel lock off)."
@@ -3539,6 +3575,22 @@ async def stop_governed_task_run(
     t_team = task.team if task else None
     if not PermissionMatrix.can_stop_run(user, t_owner, t_team):
         raise HTTPException(status_code=403, detail="Forbidden: Role not authorized to stop this run.")
+
+    if task and getattr(task, "node_id", None):
+        from .node_protocol import notify_node_command
+        storage.enqueue_node_command(
+            command_id=f"cmd_{uuid.uuid4().hex[:12]}",
+            node_id=task.node_id,
+            kind="stop",
+            payload={"task_id": task_id, "reason": "operator_stop"},
+        )
+        notify_node_command(task.node_id)
+        return {
+            "task_id": task_id,
+            "status": "stopping",
+            "killed": True,
+            "cancelled_before_start": False,
+        }
 
     manager = get_run_manager()
     try:
@@ -3709,15 +3761,15 @@ async def get_task_output_files(task_id: str, request: Request = None) -> dict[s
         raise HTTPException(status_code=403, detail="Forbidden: You do not have permission to view this run.")
 
     ws_root = task.workspace_root
-    if not ws_root:
+    if not ws_root and not getattr(task, "node_id", None):
         # A run that failed or was cancelled before intake has no workspace; never fall back to
         # a path relative to the server's working directory.
         return {"task_id": task_id, "files": []}
-    out_dir = Path(ws_root) / "output"
+    out_dir = Path(ws_root) / "output" if ws_root else None
     files = []
     boundary = storage.get_boundary(task_id)
     canary = (boundary.metadata.get("canary") if boundary else None) or None
-    if out_dir.is_dir():
+    if out_dir is not None and out_dir.is_dir():
         for p in sorted(out_dir.glob("**/*")):
             if p.is_file():
                 try:
@@ -3746,6 +3798,23 @@ async def get_task_output_files(task_id: str, request: Request = None) -> dict[s
                     # Does this output contain a private (decoy) file's unique code?
                     "contains_private": (canary in content) if canary else None,
                 })
+
+    if getattr(task, "node_id", None) and hasattr(storage, "list_node_outputs"):
+        import base64 as _b64
+        for no in storage.list_node_outputs(task_id):
+            raw = _b64.b64decode(no["content_b64"])
+            content = raw[:20000].decode("utf-8", "replace")
+            files.append({
+                "path": no["rel_path"],
+                "name": Path(no["rel_path"]).name,
+                "size": int(no["size_bytes"]),
+                "content": content,
+                "truncated": len(raw) > 20000,
+                "sha256": no["sha256"],
+                "location": None,
+                "windows_location": None,
+                "contains_private": (canary in content) if canary else None,
+            })
 
     return {
         "task_id": task_id,
@@ -4043,3 +4112,105 @@ async def stream_a2a_job(root_task_id: str, request: Request) -> StreamingRespon
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# --------------------------------------------------------------------------------------
+# Remote Nodes Admin API (NODE-1)
+# --------------------------------------------------------------------------------------
+
+class NodeCreateRequest(BaseModel):
+    name: str
+
+
+@governance_router.get("/nodes")
+def list_governance_nodes(request: Request = None) -> dict[str, Any]:
+    user = get_current_user_session(request)
+    storage = get_storage()
+    from .node_protocol import get_node_tls_cert_and_fingerprint
+    _, _, fp = get_node_tls_cert_and_fingerprint()
+    nodes = storage.list_nodes()
+    if user.role not in (Role.ADMIN, Role.SECURITY_REVIEWER, Role.AUDITOR):
+        # Non-admins see basic online/name list for "Run on" selector
+        nodes = [
+            {"node_id": n["node_id"], "name": n["name"], "status": n["status"], "facts": n.get("facts") or {}}
+            for n in nodes
+        ]
+    return {
+        "nodes": nodes,
+        "tls_fingerprint": fp,
+        "node_port": os.getenv("NODE_PORT") or None,
+    }
+
+
+@governance_router.post("/nodes")
+def create_governance_node(
+    payload: NodeCreateRequest,
+    request: Request,
+    _token: str = Depends(verify_operator_token),
+) -> dict[str, Any]:
+    import hashlib as _hl
+    import secrets as _sec
+    user = authenticate_token(_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token.")
+    if user.role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Forbidden: Admin role required to add nodes.")
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Node display name is required.")
+
+    storage = get_storage()
+    node_id = f"node_{uuid.uuid4().hex[:12]}"
+    code = _sec.token_hex(12)
+    code_hash = _hl.sha256(code.encode("utf-8")).hexdigest()
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=15)).isoformat()
+    node = storage.create_node(
+        node_id=node_id,
+        name=name,
+        enroll_code_hash=code_hash,
+        enroll_expires_at=expires_at,
+    )
+    from .node_protocol import get_node_tls_cert_and_fingerprint
+    _, _, fp = get_node_tls_cert_and_fingerprint()
+    nport = os.getenv("NODE_PORT", "8443").strip() or "8443"
+    host = request.url.hostname or "127.0.0.1"
+    enroll_cmd = (
+        f"python -m demo.security_monitor.node_agent enroll "
+        f"--console https://{host}:{nport} --code {code} --pin {fp}"
+    )
+    return {
+        "node": node,
+        "code": code,
+        "expires_at": expires_at,
+        "tls_fingerprint": fp,
+        "enroll_command": enroll_cmd,
+    }
+
+
+@governance_router.post("/nodes/{node_id}/revoke")
+def revoke_governance_node(
+    node_id: str,
+    _token: str = Depends(verify_operator_token),
+) -> dict[str, Any]:
+    user = authenticate_token(_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid token.")
+    if user.role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Forbidden: Admin role required to revoke nodes.")
+    storage = get_storage()
+    node = storage.revoke_node(node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="Node not found.")
+    from .node_protocol import notify_node_command
+    for t in storage.list_running_tasks_for_node(node_id):
+        storage.enqueue_node_command(
+            command_id=f"cmd_{uuid.uuid4().hex[:12]}",
+            node_id=node_id,
+            kind="stop",
+            payload={"task_id": t.task_id, "reason": "node_revoked"},
+        )
+        t.status = TaskLifecycle.FAILED
+        t.completed_at = datetime.now(timezone.utc).isoformat()
+        storage.save_task(t)
+    notify_node_command(node_id)
+    return {"ok": True, "node": node}

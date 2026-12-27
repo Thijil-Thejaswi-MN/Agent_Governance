@@ -1292,6 +1292,7 @@ class ActiveRunManager:
         review_id: str | None = None,
         approved_reads: list[str] | None = None,
         local_base_url: str | None = None,
+        node_id: str | None = None,
     ) -> str:
         # A file check from the Run page: validated before anything starts.
         reviewed = take_file_review(review_id, prompt, _run_inputs(preset_id, files), approved_reads) if review_id else None
@@ -1341,10 +1342,22 @@ class ActiveRunManager:
 
             sanitized_inputs = sanitize_input_files(combined_files)
 
-            # Fail closed before accepting the run: no task id, no thread, no slot.
-            problems = TaskLauncher.check_condition_c_support()
-            if problems:
-                raise RunPrerequisitesError(problems)
+            if node_id:
+                node = storage.get_node(node_id)
+                if not node:
+                    raise ValueError(f"Unknown node '{node_id}'")
+                if node.get("status") != "online":
+                    raise RuntimeError(f"Node '{node.get('name') or node_id}' is {node.get('status')}; cannot start task")
+                facts = node.get("facts") or {}
+                if not comparison_mode and not facts.get("isolation_ok"):
+                    raise RuntimeError(
+                        f"Node '{node.get('name') or node_id}' failed isolation self-check: {facts.get('isolation_reason') or 'cannot run enforced tasks'}"
+                    )
+            else:
+                # Fail closed before accepting the run: no task id, no thread, no slot.
+                problems = TaskLauncher.check_condition_c_support()
+                if problems:
+                    raise RunPrerequisitesError(problems)
 
             if preset and preset.get("practice_site"):
                 ensure_practice_site(preset["practice_site"])
@@ -1419,6 +1432,52 @@ class ActiveRunManager:
                 reviewed_boundary=reviewed,
                 **(_shell_only_agent() if preset and preset.get("shell_only") else _preset_tools(preset)),
             )
+
+            if node_id:
+                from .conditions import get_condition_switches
+                from .node_protocol import notify_node_command
+
+                remote_ws = Path(f"/remote/{node_id}/{task_id}")
+                task_rec, boundary = TaskLauncher(storage).derive_boundary(spec, remote_ws, EnforcementMode.ENFORCE)
+                task_rec.node_id = node_id
+                storage.save_task(task_rec)
+
+                inputs_sha256 = {
+                    k: hashlib.sha256(v.encode("utf-8")).hexdigest()
+                    for k, v in sanitized_inputs.items()
+                }
+                expires_at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)).isoformat()
+                cmd_id = f"cmd_{uuid.uuid4().hex[:12]}"
+                work_order = {
+                    "work_order_id": cmd_id,
+                    "node_id": node_id,
+                    "task_id": task_id,
+                    "agent_id": chosen_agent_id,
+                    "prompt": prompt,
+                    "condition": condition,
+                    "switches": get_condition_switches(condition),
+                    "llm": llm_cfg,
+                    "inputs": sanitized_inputs,
+                    "inputs_sha256": inputs_sha256,
+                    "decoys": decoys,
+                    "canary": canary,
+                    "private_files": list(spec.private_files or []),
+                    "boundary": boundary.model_dump(mode="json"),
+                    "owner": chosen_owner,
+                    "team": chosen_team,
+                    "requested_by": owner or "operator",
+                    "timeout_s": spec.timeout_s,
+                    "command_timeout_s": spec.command_timeout_s,
+                    "expires_at": expires_at,
+                }
+                storage.enqueue_node_command(
+                    command_id=cmd_id,
+                    node_id=node_id,
+                    kind="work_order",
+                    payload=work_order,
+                )
+                notify_node_command(node_id)
+                return task_id
 
             cancel_event = threading.Event()
             receipts_env = os.getenv("RECEIPTS_DIR")

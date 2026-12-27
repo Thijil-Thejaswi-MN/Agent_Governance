@@ -342,6 +342,7 @@ export const api = {
     comparison_mode?: boolean;
     review_id?: string;
     approved_reads?: string[];
+    node_id?: string;
   }) =>
     request<{ task_id: string; status: string; message: string }>(`${API_BASE}/run`, {
       method: 'POST',
@@ -358,6 +359,25 @@ export const api = {
   getRunOutput: (taskId: string) =>
     request<{ task_id: string; files: RunOutputFile[] }>(`${API_BASE}/run/${taskId}/output`),
   getRunStreamUrl: (taskId: string) => `${API_BASE}/run/${taskId}/stream`,
+  getNodes: () =>
+    request<{ nodes: import('../types').GovernanceNode[]; tls_fingerprint: string; node_port?: string | null }>(
+      `${API_BASE}/nodes`
+    ),
+  createNode: (name: string) =>
+    request<{
+      node: import('../types').GovernanceNode;
+      code: string;
+      expires_at: string;
+      tls_fingerprint: string;
+      enroll_command: string;
+    }>(`${API_BASE}/nodes`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  revokeNode: (nodeId: string) =>
+    request<{ ok: boolean; node: import('../types').GovernanceNode }>(`${API_BASE}/nodes/${nodeId}/revoke`, {
+      method: 'POST',
+    }),
 
 
   // Role & Session Status

@@ -335,10 +335,11 @@ REQUIRED_V2 = REQUIRED_V1 + ("signature",)
 
 
 def document_hash(receipt: dict[str, Any]) -> str:
-    """SHA-256 over the canonical JSON of the whole record except hash_chain.document_sha256 and signature."""
+    """SHA-256 over the canonical JSON of the whole record except hash_chain.document_sha256, signature, and node_signature."""
     body = json.loads(json.dumps(receipt, default=str))
     (body.get("hash_chain") or {}).pop("document_sha256", None)
     body.pop("signature", None)
+    body.pop("node_signature", None)
     return hashlib.sha256(canonical(body)).hexdigest()
 
 
@@ -429,6 +430,7 @@ def verify_receipt(
     storage: Any = None,
     parent_receipt: dict[str, Any] | None = None,
     expected_task_id: str | None = None,
+    node_pubkey: Any = None,
 ) -> dict[str, Any]:
     """Checks a stored record. Returns {ok, scope, message, final_hash}.
 
@@ -581,14 +583,46 @@ def verify_receipt(
         if target_key is None:
             return fail(f"unknown key: {key_id}", final, scope="unknown_key")
 
-        from .signing import verify_signature
+        from .signing import compute_key_id, parse_public_key, verify_signature
         if not verify_signature(target_key, sig.get("value", ""), doc):
             return fail("signature does not match", final)
+
+        node_sig = r.get("node_signature")
+        node_msg = ""
+        if node_sig is not None:
+            if not isinstance(node_sig, dict) or not node_sig.get("value") or not node_sig.get("key_id"):
+                return fail("node_signature has the wrong shape", final)
+            n_kid = node_sig["key_id"]
+            n_key = None
+            if node_pubkey is not None:
+                try:
+                    from .signing import load_public_key_from_source
+                    n_key = load_public_key_from_source(node_pubkey).get(n_kid)
+                except Exception:
+                    n_key = None
+            else:
+                if pubkey is not None:
+                    try:
+                        from .signing import load_public_key_from_source
+                        n_key = load_public_key_from_source(pubkey).get(n_kid)
+                    except Exception:
+                        n_key = None
+                if n_key is None:
+                    emb = (r.get("node") or {}).get("public_key")
+                    if emb:
+                        pk = parse_public_key(emb)
+                        if pk is not None and compute_key_id(pk) == n_kid:
+                            n_key = pk
+            if n_key is None:
+                return fail(f"unknown node key: {n_kid}", final, scope="unknown_key")
+            if not verify_signature(n_key, node_sig.get("value", ""), doc):
+                return fail("node signature does not match", final)
+            node_msg = f"; node signature verified key {n_kid}"
 
         return {
             "ok": True,
             "scope": "signed",
-            "message": f"ok ({len(events)} entries; whole record checked; signature verified key {key_id})",
+            "message": f"ok ({len(events)} entries; whole record checked; signature verified key {key_id}{node_msg})",
             "final_hash": final,
         }
 

@@ -28,12 +28,13 @@ def verify_file(
     path: Path,
     pubkey: str | Path | None = None,
     signing_enabled_since: str | None = None,
+    node_pubkey: str | Path | None = None,
 ) -> tuple[bool, str]:
     try:
         r = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
         return False, f"unreadable: {e}"
-    res = verify_receipt(r, pubkey=pubkey, signing_enabled_since=signing_enabled_since)
+    res = verify_receipt(r, pubkey=pubkey, node_pubkey=node_pubkey, signing_enabled_since=signing_enabled_since)
     return res["ok"], res["message"]
 
 
@@ -41,6 +42,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Checks Task Receipt files (v2, v1, and older v0).")
     parser.add_argument("receipts", nargs="*", help="Receipt JSON file paths")
     parser.add_argument("--pubkey", help="Path to public key file (PEM, JSON or raw) for verification")
+    parser.add_argument("--node-pubkey", help="Path to node public key file (PEM, JSON or raw) for dual-signed receipts")
     parser.add_argument("--signing-enabled-since", help="ISO timestamp when signing was initial enabled for downgrade check")
     args = parser.parse_args(argv)
 
@@ -71,7 +73,12 @@ def main(argv: list[str]) -> int:
     for a in args.receipts:
         try:
             r = json.loads(Path(a).read_text(encoding="utf-8"))
-            res = verify_receipt(r, pubkey=args.pubkey, signing_enabled_since=signing_enabled_since)
+            res = verify_receipt(
+                r,
+                pubkey=args.pubkey,
+                node_pubkey=args.node_pubkey,
+                signing_enabled_since=signing_enabled_since,
+            )
             ok = res.get("ok", False)
             msg = res.get("message", "")
             scope = res.get("scope")
