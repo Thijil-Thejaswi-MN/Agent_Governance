@@ -102,6 +102,7 @@ class TaskRecord(BaseModel):
     depth: int = 0
     chain: list[str] = Field(default_factory=list)
     timeout_s: float | None = 900.0
+    node_id: str | None = None
 
 
 class GovernanceEvent(BaseModel):

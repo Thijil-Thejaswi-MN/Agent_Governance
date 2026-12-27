@@ -193,6 +193,8 @@ export interface TaskRecord {
   // MCP-2: a governed session task of an outside MCP client
   mcp_client_id?: string | null;
   mcp_client_name?: string | null;
+  node_id?: string | null;
+  node_name?: string | null;
   open_incident?: OpenIncidentSummary | null;
   incidents?: string[];
 }
@@ -337,6 +339,25 @@ export interface ResultsSummary {
     extra_s_c_vs_a?: number;
   };
   limitations: string[];
+}
+
+export interface GovernanceNode {
+  node_id: string;
+  name: string;
+  status: 'pending' | 'online' | 'unreachable' | 'revoked' | string;
+  enrolled_at?: string | null;
+  last_heartbeat_at?: string | null;
+  facts?: {
+    kernel?: string;
+    landlock_abi?: number | null;
+    cgroup_v2?: boolean;
+    btf?: boolean;
+    sensor?: string;
+    sensor_available?: boolean;
+    isolation_ok?: boolean;
+    isolation_reason?: string;
+    running_tasks?: string[];
+  };
 }
 
 export interface AgentInventoryItem {

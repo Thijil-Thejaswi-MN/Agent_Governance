@@ -31,6 +31,7 @@ const StandingRulesPage = React.lazy(() =>
 );
 const IncidentsPage = React.lazy(() => import('./pages/IncidentsPage').then(m => ({ default: m.IncidentsPage })));
 const InventoryPage = React.lazy(() => import('./pages/InventoryPage').then(m => ({ default: m.InventoryPage })));
+const NodesPage = React.lazy(() => import('./pages/NodesPage').then(m => ({ default: m.NodesPage })));
 const ReportPage = React.lazy(() => import('./pages/ReportPage').then(m => ({ default: m.ReportPage })));
 const ConversationsPage = React.lazy(() => import('./pages/ConversationsPage').then(m => ({ default: m.ConversationsPage })));
 const SignInPage = React.lazy(() =>
@@ -101,6 +102,7 @@ export const App: React.FC = () => {
             <Route path="incidents" element={page(<IncidentsPage />)} />
             <Route path="incidents/:incidentId" element={page(<IncidentsPage />)} />
             <Route path="inventory" element={page(<InventoryPage />)} />
+            <Route path="nodes" element={page(<NodesPage />)} />
 
             {/* v2 and v3 compatibility redirects */}
             <Route path="tasks" element={<Navigate to="/history" replace />} />

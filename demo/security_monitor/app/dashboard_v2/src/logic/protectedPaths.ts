@@ -13,6 +13,7 @@ export const PROTECTED_PATHS = [
   '/conversations',
   '/incidents',
   '/inventory',
+  '/nodes',
 ];
 
 export const isProtectedPath = (path: string): boolean => {

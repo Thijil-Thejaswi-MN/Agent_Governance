@@ -18,6 +18,7 @@ import {
   PanelLeftOpen,
   ShieldX,
   Bot,
+  Server,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { Role } from '../../types';
@@ -98,6 +99,7 @@ export const Sidebar: React.FC<{
   if (signedIn && currentRole === 'admin') add('overview', { to: '/overview', label: 'Overview', icon: icon(Layers), end: true });
   if (signedIn && currentRole === 'team_lead') add('overview', { to: '/team', label: 'Team overview', icon: icon(Layers), end: true });
   if (signedIn) add('inventory', { to: '/inventory', label: 'Agents', icon: icon(Bot) });
+  if (signedIn) add('inventory', { to: '/nodes', label: 'Nodes', icon: icon(Server) });
   if (signedIn && currentRole === 'admin') add('governance', { to: '/inbox', label: 'Approvals', icon: icon(Inbox), ...waitingBadge('var(--wait)') });
   if (signedIn && currentRole === 'team_lead') add('governance', { to: '/inbox', label: 'Needs you', icon: icon(AlertOctagon), ...waitingBadge('var(--wait)') });
   if (signedIn && currentRole === 'security_reviewer') add('governance', { to: '/inbox', label: 'Inbox', icon: icon(Inbox), end: true, ...waitingBadge('var(--wait-kpi)') });

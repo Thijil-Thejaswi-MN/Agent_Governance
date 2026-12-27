@@ -61,6 +61,8 @@ export const AskPage: React.FC = () => {
     { id: 'travel_bot', name: 'Travel Bot', owner: 'Kiran S', team: 'travel desk', description: 'Plans business trips' },
   ]);
   const [agentId, setAgentId] = useState<string>('finance_bot');
+  const [nodes, setNodes] = useState<import('../types').GovernanceNode[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>('');
   const [prompt, setPrompt] = useState('');
   const [files, setFiles] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState<BoundaryPreviewResponse | null>(null);
@@ -91,8 +93,10 @@ export const AskPage: React.FC = () => {
       api.getRunModels(),
       api.getActiveRun(),
       api.getRunAgents().catch(() => [] as ConfiguredAgent[]),
+      api.getNodes().catch(() => ({ nodes: [] as import('../types').GovernanceNode[] })),
     ])
-      .then(([ps, ms, active, ags]) => {
+      .then(([ps, ms, active, ags, nodesRes]) => {
+        setNodes((nodesRes?.nodes || []).filter(n => n.status === 'online'));
         setPresets(ps);
         const all = [...ms.models];
         if (!all.includes('scripted')) all.push('scripted');
@@ -228,6 +232,7 @@ export const AskPage: React.FC = () => {
         files,
         agent_id: agentId,
         comparison_mode: comparisonMode && canCompare,
+        ...(selectedNodeId ? { node_id: selectedNodeId } : {}),
         ...(modelChooses && review ? { review_id: review.review_id, approved_reads: kept } : {}),
       });
       navigate(`/run/${res.task_id}`);
@@ -312,6 +317,22 @@ export const AskPage: React.FC = () => {
                       {formatModelOption(m)}
                     </option>
                   ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-[14px]" style={{ color: 'var(--text-2)' }}>
+              <span>Run on</span>
+              <select
+                id="run-node-select"
+                value={selectedNodeId}
+                onChange={e => setSelectedNodeId(e.target.value)}
+                className="min-h-[44px] sm:min-h-[40px] px-3 rounded-lg text-[14px] outline-none bg-surface-2 text-fg border border-line focus:border-line-strong"
+              >
+                <option value="">This machine</option>
+                {nodes.map(n => (
+                  <option key={n.node_id} value={n.node_id}>
+                    {n.name}
+                  </option>
+                ))}
               </select>
             </label>
             {missingTools.length > 0 && (

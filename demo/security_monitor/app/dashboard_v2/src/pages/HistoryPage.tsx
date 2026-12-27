@@ -101,6 +101,14 @@ export const HistoryPage: React.FC = () => {
                           from outside caller {t.inbound_caller_name || t.inbound_caller_id}
                         </span>
                       )}
+                      {t.node_id && (
+                        <span
+                          data-badge="remote-node"
+                          className="text-[11px] font-medium px-2 py-0.5 rounded-full whitespace-nowrap bg-surface-2 text-info border border-line shrink-0"
+                        >
+                          ran on node {t.node_name || t.node_id}
+                        </span>
+                      )}
                       {(t.mcp_client_name || t.mcp_client_id) && (
                         <span
                           data-badge="mcp-client"
